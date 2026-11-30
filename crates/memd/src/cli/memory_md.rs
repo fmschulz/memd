@@ -30,7 +30,7 @@ mod digest_scope_tests;
 #[cfg(test)]
 mod tests;
 
-use crate::experience::{recent_lessons, RecentLesson};
+use crate::experience::{recent_host_lessons, recent_lessons, HostLesson, RecentLesson};
 pub(super) use action::explicit_agent_action;
 use collect::{collect_project_state, memory_state_from_scan};
 use evaluate::evaluate_agent_usefulness;
@@ -43,6 +43,7 @@ use rank::{
     suppress_unrelated_machine_takeaways, ScanOutcome, ScopedSuppressionReasons,
 };
 use render::render_memory_md;
+pub(super) use render::{evidence_label, inert_text, lesson_conditions, lesson_guidance, ID_CHARS};
 
 /// Priority threshold above which a user-tagged lesson is preserved
 /// even if a digest already covers its task. Mirrors the rule that
@@ -57,6 +58,8 @@ const HIT_WINDOW_DAYS: u32 = 30;
 const STALE_CHUNK_AGE_MS: i64 = 30 * 86_400_000;
 /// Page size of the listed-chunk scan (stores without metadata rows).
 const READABLE_SCAN_PAGE_SIZE: usize = 1_000;
+/// Shared lessons of the current machine shown in `Host Gotchas`.
+const HOST_LESSON_LIMIT: usize = 3;
 /// Safety caps on the rows one refresh reads per section. A scan that reaches
 /// a cap prints a warning in the digest.
 const PROJECT_SCAN_MAX_ROWS: usize = 50_000;
@@ -82,8 +85,12 @@ pub(super) struct MemoryMdOptions {
     pub(super) output: PathBuf,
     pub(super) project_limit: usize,
     pub(super) global_limit: usize,
-    /// Current lessons of the project to show; 0 turns the block off.
+    /// Current lessons of the project to show; 0 turns the block and
+    /// `Host Gotchas` off.
     pub(super) lesson_limit: usize,
+    /// Name of the machine the digest is written on. With it, shared lessons
+    /// recorded for that machine are shown in `Host Gotchas`.
+    pub(super) host: Option<String>,
     pub(super) candidate_k: usize,
     pub(super) explain_output: Option<PathBuf>,
     /// Directory whose docs the repo-novelty gate reads; defaults to
@@ -270,10 +277,19 @@ pub(super) async fn refresh_memory_md_with_health<S: Store>(
         .iter()
         .filter(|lesson| lesson.skipped.is_none())
         .collect::<Vec<_>>();
+    let shown_problem_ids = shown_lessons
+        .iter()
+        .map(|lesson| lesson.problem_id.clone())
+        .collect::<Vec<_>>();
+    let host_lessons = match options.host.as_deref().filter(|_| lesson_limit > 0) {
+        Some(host) => host_lessons(store, &tenant, host, &shown_problem_ids).await?,
+        None => Vec::new(),
+    };
     let rendered = render_memory_md(
         &project_state,
         &project_takeaways,
         &shown_lessons,
+        &host_lessons,
         &global_takeaways,
     );
     atomic_replace(&output_path, rendered.as_bytes())?;
@@ -319,6 +335,7 @@ pub(super) async fn refresh_memory_md_with_health<S: Store>(
         "project_takeaways": project_takeaways.len(),
         "global_takeaways": global_takeaways.len(),
         "project_lessons": shown_lessons.len(),
+        "host_lessons": host_lessons.len(),
         "candidate_k": candidate_k,
         "project_state": project_state,
         "agent_usefulness": agent_usefulness
@@ -338,6 +355,20 @@ async fn recent_project_lessons<S: Store>(
     };
     let scope = digest_scope(tenant, Some(project_id));
     match recent_lessons(store, tenant, &scope.project_ids, limit).await {
+        Err(error) if is_unsupported_store_capability(&error) => Ok(Vec::new()),
+        result => result,
+    }
+}
+
+/// Shared lessons recorded for `host`, without the cases already shown as
+/// recent lessons. A store without task artifacts has none.
+async fn host_lessons<S: Store>(
+    store: &S,
+    tenant: &TenantId,
+    host: &str,
+    shown_problem_ids: &[String],
+) -> Result<Vec<HostLesson>> {
+    match recent_host_lessons(store, tenant, host, shown_problem_ids, HOST_LESSON_LIMIT).await {
         Err(error) if is_unsupported_store_capability(&error) => Ok(Vec::new()),
         result => result,
     }

@@ -214,6 +214,40 @@ impl PersistentStore {
         self.search_with_scores_impl(tenant_id, query, k).await
     }
 
+    /// Query only the dense vector index to obtain un-normalized cosine
+    /// similarity scores, even when hybrid reranking is the primary search
+    /// path. Returns `Ok(None)` when no dense searcher or model is available.
+    pub(super) async fn dense_scores_only(
+        &self,
+        tenant_id: &TenantId,
+        query: &str,
+        k: usize,
+    ) -> Result<Option<Vec<(MemoryChunk, f32)>>> {
+        let Some(ref searcher) = self.dense_searcher else {
+            return Ok(None);
+        };
+        let fetch_k = k.saturating_mul(2).min(k.saturating_add(256));
+        let (dense_results, _, _) =
+            match searcher.search_with_timing(tenant_id, query, fetch_k).await {
+                Ok(answer) => answer,
+                Err(MemdError::ModelUnavailable(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+        let mut results = Vec::with_capacity(dense_results.len().min(k));
+        for result in dense_results {
+            if results.len() >= k {
+                break;
+            }
+            if let Some(chunk) = self
+                .get_chunk_for_retrieval(tenant_id, &result.chunk_id, "dense_scores_only")
+                .await?
+            {
+                results.push((chunk, result.score));
+            }
+        }
+        Ok(Some(results))
+    }
+
     pub(super) async fn delete_chunk(
         &self,
         tenant_id: &TenantId,

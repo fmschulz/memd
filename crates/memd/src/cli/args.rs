@@ -385,7 +385,8 @@ pub enum CliCommand {
         global_limit: usize,
 
         /// Maximum current lessons of the project to show in the
-        /// `Recent Lessons` block, capped at 10. 0 turns the block off.
+        /// `Recent Lessons` block, capped at 10. 0 turns the block and the
+        /// `Host Gotchas` block off.
         #[arg(long, default_value_t = 3)]
         lesson_limit: usize,
 

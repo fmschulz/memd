@@ -32,7 +32,7 @@ For write-quality expectations and cleanup safety, see the
 | `memd export`, `memd export-markdown`, `memd export-omf`, `memd import-omf` | Portable local memory operations. |
 | `memd init` | Write `.memd/` scope files and CLI guardrail blocks. |
 | `memd doctor` | Diagnose binary discovery (incl. PATH-binary version skew), the resolved `--data-dir`, warm-worker reachability and worker-vs-CLI version skew, global agent rules, Claude Code SessionStart hook, and current project scope; `--strict` exits 2 when any check fails. |
-| `memd memory-md` | Refresh project-root `memory.md` with ranked fact libraries and up to 3 recent lessons (`--lesson-limit`) for session-start use. |
+| `memd memory-md` | Refresh project-root `memory.md` with ranked fact libraries, up to 3 recent lessons (`--lesson-limit`), and up to 3 shared lessons recorded for the current machine (`Host Gotchas`) for session-start use. |
 | `memd eval-memory-md` | Gate startup-memory quality with `--min-useful-ratio` and `--max-generated-wrappers`; evaluate into `memory-eval.md`. |
 | `memd eval-retrieval` | Gate retrieval quality with precision, hit-rate, recall, and MRR thresholds. |
 | `memd audit` | Report tenant/project storage shape, generated-wrapper noise, alias groups, unreadable active rows, and routine progress summaries that still lack an expiry; `--strict` exits 2 when `unreadable_active_chunks > 0`. |
@@ -57,16 +57,29 @@ list of every physical chunk created by document splitting.
   excluded experience projections and generated digests, the rows excluded by status, and whether a
   cap truncated the scan. Its `lessons` array lists each lesson candidate with
   the problem ID, lesson artifact ID, event time and skip reason (`superseded`,
-  `conflict`, `over_limit`, `too_large`, `unresolvable`; null when shown).
+  `conflict`, `retired`, `over_limit`, `too_large`, `unresolvable`; null when shown).
 - `memory-md --lesson-limit <n>` (default 3, maximum 10, 0 turns the block off)
   sets the `Recent Lessons` block, which follows the project facts. It lists
   the newest (by creation time) current lessons of the active project (and its aliases), written as inert single-line text with fixed field lengths: a
-  superseded lesson, a case with conflicting lessons, a case with more than
-  200 stored artifacts and lessons of other
+  superseded lesson, a retired case, a case with conflicting lessons, a case
+  with more than 200 stored artifacts and lessons of other
   projects are left out. It does not use `--project-limit` places and skips the
   repository-coverage and dedupe gates. The command result reports
   `project_lessons`. Recall lessons of other projects with
   `memd experience find`.
+- `memory-md` adds a `Host Gotchas` block after `Recent Lessons` when shared
+  lessons name the current machine in their `machine` condition. It reads the
+  whole tenant, so lessons of other projects appear. The machine matches when
+  the names are equal in any letter case, or when one part of a `cluster:node`
+  name is the short host name (`dori:ln009` matches the hosts `ln009` and
+  `dori`). At most 3 lessons are shown, ranked by `helped - 2 * failed` (not
+  below zero), then executed before observed evidence, then newest. Each line
+  shows the guidance, `when`, `applies to`, `helped` and `failed` when above
+  zero, `evidence`, the case ID, and the shared ID when the case has one. A
+  retired case, a superseded lesson, a case with conflicting lessons, a
+  project-only lesson, and a case already in `Recent Lessons` are left out.
+  Only the 50 newest matching lessons are read. `--lesson-limit 0` turns this
+  block off too. The command result reports `host_lessons`.
 - `memory-md` renders a generation date and scope before the fact libraries.
   `Memory health` prints `facts: <P> visible in project <id>, <T> visible in
   tenant <tenant>` (`<P>` counts the facts the scan admitted, so it skips
@@ -129,11 +142,15 @@ project configuration rules. See the [worked procedure](experience-how-to.md).
 
 | Command | Input and behavior |
 | --- | --- |
+| `experience note FILE --jsonl` | Reads JSON Lines and stores every line in one run. A line is a case file, or an envelope `{"case": CASE, "shared_id": "ID", "project": "PROJECT", "outcomes": {"helped": 7, "failed": 0, "not_applicable": 0}, "retired": {"reason": "...", "superseded_by": "..."}}`; every field but `case` is optional, `retired` also takes `false` (make the case active) or `null` (no change), and an unknown field is an error. A line whose `shared_id` the tenant already stores, in any project, adds no case: only a changed `outcomes` baseline or retirement state is written. Works with `--compact`; not with `--emit` or `--shared-id`. Prints `{"processed", "created", "updated", "replayed", "failed", "errors": [{"line", "error"}]}`. A line that fails does not stop the run, and the exit status stays 0, so read `failed`. |
 | `experience note FILE` | Records a solved problem from a case file (`-` reads stdin): a problem, an attempt for each `failed` item and for the `fix`, a check, and a lesson. `--emit` validates the file and prints the canonical JSON without opening a store or needing a scope. `--shared-id ID` stores `agentdash:ID` in provenance. `--compact` stores the full case but makes only the lesson searchable, in one row unless the lesson is long enough to be split (see `rows_written`). A call that stopped half way is finished by the same call again, not repeated as a second case. A repeat call returns the stored case (`replay`) only for the same ID, or, without an ID, the same problem, symptoms, fix, check, and `applies_when`. Prints `problem_id`, `attempt_ids`, `check_id`, `lesson_id`, `evidence`, `replay`, and `rows_written` (chunk rows the store wrote; 0 on a replay). The format is in [Experience memory](experience-memory.md#a-case-file-records-a-solved-problem-in-one-call). |
 | `experience record --json JSON` | Accepts `event`, optional `observed_at_ms`, and optional `provenance` with evidence fields such as `path`, `uri`, `repo`, and `commit`. `--input FILE` reads the same object from a file. |
-| `experience get PROBLEM_ID` | Returns the problem, events, current lessons, conflicts, and `resolution_state`. Reads a case from another project when it has a current shared lesson, and then returns only its shared lessons and their checks. Read-only. |
+| `experience get PROBLEM_ID` | Returns the problem, events, current lessons, conflicts, and `resolution_state`, plus `outcomes` and `retired` when the case has them. Reads a case from another project when it has a current shared lesson, and then returns only its shared lessons and their checks. Read-only. |
 | `experience check ATTEMPT_ID -- PROGRAM ARGS` | Runs the explicit program locally and records a receipt for that attempt. Repeated `--evidence PATH` selects source files. `--timeout-seconds` defaults to 60 and accepts 1–3600. |
-| `experience find QUERY` | Returns applicable current lessons or abstains. Each lesson carries `evidence` (`executed` or `observed`). Includes lessons that other projects share; options: `--machine`, `--tool`, `--version`, `--project-only` (exclude shared lessons from other projects), and `--limit` (default 5). Read-only. |
+| `experience find QUERY` | Returns current lessons that share words with the query, in their symptom terms (2 each) or guidance (1 each), or abstains. The store's hybrid search score of each lesson (`semantic_score`) ranks the matches; it admits a lesson without a shared word only in a store that searches by substring (`--in-memory`), where the score means the row holds the whole query. Each lesson carries `evidence` (`executed` or `observed`), `lexical_score`, and, when present, `semantic_score`, `unverified_conditions`, `shared_id`, `outcomes`, and `retired`. `--machine`, `--tool`, and `--version` leave out a lesson that states another value. A condition you do not pass is listed in `unverified_conditions` and does not block the lesson; `--strict` abstains instead. Without `--machine`, lessons of the calling machine rank first and none is left out. Other options: `--project-only` (exclude shared lessons from other projects), `--include-retired`, `--limit` (default 5), and `--human` (short text list instead of JSON). Read-only. |
+| `experience outcome PROBLEM_ID` | Records one reuse of the case: exactly one of `--helped`, `--failed`, or `--not-applicable`, and an optional `--note`. Prints the totals of the case. Works on a case of another project when it has a shared lesson. |
+| `experience retire PROBLEM_ID --reason TEXT` | Retires the case, so `find`, `Recent Lessons`, and `Host Gotchas` stop showing its lessons. `--superseded-by REF` names the replacement. The records stay; `find --include-retired` and `get` still show them. |
+| `experience reflect` | Reviews the cases in scope and prints `promote_candidates`, `failing_cases`, `active_count`, `retired_count`, `executed_count`, `unverified_observed_count`, and `zero_reuse_count`. Options: `--project-only`, `--min-helped` (default 5), `--limit` (default 20 per list), and `--human`. Read-only. |
 | `experience export PROBLEM_ID...` | Writes a `memd-experience` version 1 JSON bundle to stdout. Read-only. |
 | `experience import FILE` | Validates and imports a bundle; returns inserted and replayed artifact IDs. Exact replay inserts nothing. |
 
@@ -160,8 +177,10 @@ the receipt was stored; inspect `status` to determine the verifier's result.
 Interrupted checks return an error when no complete receipt is available.
 
 The corresponding structured operations are `experience.note`,
-`experience.record`, `experience.record_check`, `experience.get`,
-`experience.find`, `experience.export`, and `experience.import`. They accept tenant/project scope
+`experience.note_batch`, `experience.record`, `experience.record_check`,
+`experience.get`, `experience.find`, `experience.outcome`,
+`experience.retire`, `experience.reflect`, `experience.export`, and
+`experience.import`. They accept tenant/project scope
 in their arguments. `experience.record_check` accepts a caller-reported receipt
 and does not execute a command. The CLI `experience check` is the execution
 entry point. See [Trust boundary](trust-boundary.md#experience-checks).

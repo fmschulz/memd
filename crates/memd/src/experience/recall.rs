@@ -2,16 +2,34 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::note::shared_id_of;
+use super::recent::machine_matches_host;
 use super::{
     lesson_from_event, problem_id, required_event, resolve_case, validation, ConditionalLesson,
-    LessonEvidence, LessonVisibility, ROLE_CORRECTION, ROLE_LESSON,
+    LessonEvidence, LessonVisibility, OutcomeCounts, Retirement, ROLE_CORRECTION, ROLE_LESSON,
 };
 use crate::error::Result;
-use crate::store::Store;
+use crate::store::{is_unsupported_store_capability, Store};
 use crate::task_memory::{TaskArtifact, TaskSearchFilters};
 use crate::types::{ProjectId, TenantId};
 
-/// Exact-scope and lexical query for current lessons.
+/// Lowest calibrated semantic score at which a lesson matches without a shared
+/// lexical word.
+///
+/// Applies to raw un-normalized dense cosine similarities from
+/// `Store::search_dense_scores` (where unrelated queries score ~0.05..0.25 and
+/// genuine symptom/problem paraphrases score >= 0.45 once the lesson chunk
+/// embeds problem, symptoms, applicability, and guidance) and to exact
+/// substring matches in `text_fallback` (score 1.0).
+pub const SEMANTIC_MIN_SCORE: f32 = 0.45;
+
+/// True when a fallback `Store::search_with_scores` result is calibrated to
+/// admit a zero-lexical-overlap lesson on its own.
+fn score_is_exact(retrieval_mode: &str) -> bool {
+    retrieval_mode == "text_fallback"
+}
+
+/// Scope, conditions and symptom text of a lesson search.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LessonQuery {
     pub tenant_id: TenantId,
@@ -28,15 +46,47 @@ pub struct LessonQuery {
     pub include_shared: bool,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Abstain when a lesson states a condition the query leaves out, instead
+    /// of returning the lesson with the condition listed as unverified.
+    #[serde(default)]
+    pub strict: bool,
+    /// Also return lessons of retired cases.
+    #[serde(default)]
+    pub include_retired: bool,
+    /// The machine the caller runs on. It ranks lessons of that machine first
+    /// and never excludes a lesson, except with `strict`, where it stands in
+    /// for an unstated `machine`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub prefer_machine: Option<String>,
 }
 
-/// One eligible current lesson and its lexical overlap score.
+/// One current lesson that matched, with its match scores and case state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplicableLesson {
     pub artifact: TaskArtifact,
+    /// Query words found in the lesson: 2 for each in the symptom terms plus
+    /// 1 for each in the guidance.
     pub lexical_score: usize,
     /// Whether memd ran the supporting check or the agent only observed it.
     pub evidence: LessonEvidence,
+    /// Best store score of a retrieval row of the lesson, when the store
+    /// returned one. Its scale depends on the search variant of the store;
+    /// with hybrid search it is relative to the best hit of the query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_score: Option<f32>,
+    /// Conditions the lesson states and the query did not confirm, out of
+    /// `machine`, `tool` and `version`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_conditions: Vec<String>,
+    /// ID of the case in an external exchange, such as `EXP-17`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_id: Option<String>,
+    /// Reuse counts of the case, when it has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<OutcomeCounts>,
+    /// Set for a lesson of a retired case, which only `include_retired` returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<Retirement>,
 }
 
 /// Structured reason why recall deliberately returned no lesson.
@@ -56,7 +106,30 @@ pub enum LessonRecall {
     Abstain { reason: RecallAbstention },
 }
 
-/// Retrieve current lessons that match scope, exact conditions, and symptom words.
+/// A current lesson with the state of its case.
+struct Current {
+    artifact: TaskArtifact,
+    outcomes: OutcomeCounts,
+    retired: Option<Retirement>,
+}
+
+/// A match and the sort keys that are not part of the output.
+struct Ranked {
+    item: ApplicableLesson,
+    on_preferred_machine: bool,
+}
+
+/// Retrieve current lessons that match scope and symptom.
+///
+/// A lesson matches by words shared with its symptom terms or its guidance.
+/// The store's own search scores the lessons too: the score ranks them, and
+/// in a store with exact scores it also admits a lesson without a shared
+/// word.
+///
+/// A lesson whose stated condition differs from the query never matches. A
+/// condition the query leaves out is listed in `unverified_conditions`; with
+/// `strict` it makes recall abstain instead. Conflicting current lessons
+/// always make recall abstain.
 pub async fn retrieve_lessons<S: Store + ?Sized>(
     store: &S,
     query: LessonQuery,
@@ -81,44 +154,72 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
     let mut branch_conflicts = Vec::new();
     for problem_id in problem_ids {
         let case = resolve_case(store, &query.tenant_id, &problem_id).await?;
-        for artifact in case.current_lessons {
-            current.insert(artifact.artifact_id.clone(), artifact);
+        let state = |artifact: TaskArtifact| Current {
+            artifact,
+            outcomes: case.outcomes,
+            retired: case.retired.clone(),
+        };
+        for artifact in &case.current_lessons {
+            current.insert(artifact.artifact_id.clone(), state(artifact.clone()));
         }
-        for ids in case.lesson_conflicts {
-            for id in &ids {
+        for ids in &case.lesson_conflicts {
+            for id in ids {
                 if let Some(artifact) = case
                     .events
                     .iter()
                     .find(|artifact| artifact.artifact_id == *id)
                 {
-                    current.insert(id.clone(), artifact.clone());
+                    current.insert(id.clone(), state(artifact.clone()));
                 }
             }
-            branch_conflicts.push(ids);
+            branch_conflicts.push(ids.clone());
         }
     }
 
+    let (semantic, semantic_calibrated) = semantic_scores(store, &query).await?;
+    let admits = |score: Option<f32>| {
+        semantic_calibrated && score.is_some_and(|score| score >= SEMANTIC_MIN_SCORE)
+    };
     let mut unknown_fields = BTreeSet::new();
     let mut matches = Vec::new();
-    for artifact in current.values() {
+    for entry in current.values() {
+        let artifact = &entry.artifact;
         let lesson = lesson_from_event(required_event(artifact)?)
             .expect("current lesson head must contain lesson data");
         if !scope_matches(artifact, lesson, &query) {
             continue;
         }
-        let score = lexical_overlap(&query_tokens, &lesson.symptom_terms);
-        if score == 0 {
+        if entry.retired.is_some() && !query.include_retired {
             continue;
         }
-        match conditions_match(lesson, &query) {
-            ConditionMatch::Eligible => matches.push(ApplicableLesson {
-                artifact: artifact.clone(),
-                lexical_score: score,
-                evidence: lesson.evidence,
-            }),
-            ConditionMatch::Unknown(fields) => unknown_fields.extend(fields),
-            ConditionMatch::Mismatch => {}
+        let lexical_score = 2 * lexical_overlap(&query_tokens, &lesson.symptom_terms)
+            + lexical_overlap(&query_tokens, std::slice::from_ref(&lesson.guidance));
+        let semantic_score = semantic.get(&artifact.artifact_id).copied();
+        if lexical_score == 0 && !admits(semantic_score) {
+            continue;
         }
+        let unverified_conditions = match conditions_match(lesson, &query) {
+            ConditionMatch::Eligible => Vec::new(),
+            ConditionMatch::Unknown(fields) if query.strict => {
+                unknown_fields.extend(fields);
+                continue;
+            }
+            ConditionMatch::Unknown(fields) => fields,
+            ConditionMatch::Mismatch => continue,
+        };
+        matches.push(Ranked {
+            on_preferred_machine: on_machine(lesson, query.prefer_machine.as_deref()),
+            item: ApplicableLesson {
+                artifact: artifact.clone(),
+                lexical_score,
+                evidence: lesson.evidence,
+                semantic_score,
+                unverified_conditions,
+                shared_id: shared_id_of(artifact),
+                outcomes: Some(entry.outcomes).filter(|counts| !counts.is_zero()),
+                retired: entry.retired.clone(),
+            },
+        });
     }
 
     if matches.is_empty() {
@@ -136,7 +237,7 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
 
     let matched_ids = matches
         .iter()
-        .map(|item| item.artifact.artifact_id.as_str())
+        .map(|ranked| ranked.item.artifact.artifact_id.as_str())
         .collect::<HashSet<_>>();
     for mut ids in branch_conflicts {
         if !ids.iter().any(|id| matched_ids.contains(id.as_str())) {
@@ -150,12 +251,13 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
     }
 
     let mut explicit_conflicts = BTreeSet::new();
-    for item in &matches {
-        let lesson = lesson_from_event(required_event(&item.artifact)?)
+    for ranked in &matches {
+        let artifact = &ranked.item.artifact;
+        let lesson = lesson_from_event(required_event(artifact)?)
             .expect("matched artifact must be a lesson");
         for conflict_id in &lesson.conflicts_with {
             if matched_ids.contains(conflict_id.as_str()) {
-                explicit_conflicts.insert(item.artifact.artifact_id.clone());
+                explicit_conflicts.insert(artifact.artifact_id.clone());
                 explicit_conflicts.insert(conflict_id.clone());
             }
         }
@@ -168,17 +270,99 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
         });
     }
 
+    // Lessons with a confirmed tool and version come first, so a weak match
+    // with unknown conditions cannot displace them. A machine that is only
+    // unverified does not move a lesson down: it breaks ties further below,
+    // so a lesson synced from another machine keeps its place by relevance.
     matches.sort_by(|left, right| {
-        right
-            .lexical_score
-            .cmp(&left.lexical_score)
+        unverified_environment(&left.item)
+            .cmp(&unverified_environment(&right.item))
+            .then_with(|| combined_score(&right.item).total_cmp(&combined_score(&left.item)))
+            .then_with(|| right.on_preferred_machine.cmp(&left.on_preferred_machine))
+            .then_with(|| net_helped(&right.item).cmp(&net_helped(&left.item)))
             .then_with(|| {
-                super::event_time(&right.artifact).cmp(&super::event_time(&left.artifact))
+                super::event_time(&right.item.artifact).cmp(&super::event_time(&left.item.artifact))
             })
-            .then_with(|| left.artifact.artifact_id.cmp(&right.artifact.artifact_id))
+            .then_with(|| {
+                left.item
+                    .artifact
+                    .artifact_id
+                    .cmp(&right.item.artifact.artifact_id)
+            })
     });
     matches.truncate(query.limit);
-    Ok(LessonRecall::Matches { lessons: matches })
+    Ok(LessonRecall::Matches {
+        lessons: matches.into_iter().map(|ranked| ranked.item).collect(),
+    })
+}
+
+fn unverified_environment(item: &ApplicableLesson) -> bool {
+    item.unverified_conditions
+        .iter()
+        .any(|field| field == "tool" || field == "version")
+}
+
+fn combined_score(item: &ApplicableLesson) -> f32 {
+    item.lexical_score as f32 + item.semantic_score.unwrap_or(0.0)
+}
+
+fn net_helped(item: &ApplicableLesson) -> i64 {
+    item.outcomes.map_or(0, |counts| counts.net_helped())
+}
+
+fn on_machine(lesson: &ConditionalLesson, host: Option<&str>) -> bool {
+    match (lesson.applicability.machine.as_deref(), host) {
+        (Some(machine), Some(host)) => machine_matches_host(machine, host),
+        _ => false,
+    }
+}
+
+/// Store scores of the query, by lesson artifact, paired with whether the
+/// score scale is calibrated to admit zero-lexical-overlap matches.
+///
+/// Prefers raw un-normalized dense cosine similarity (`search_dense_scores`),
+/// which stays calibrated even when hybrid reranking is the store's primary
+/// mode; falls back to `search_with_scores` when no dense searcher is present.
+async fn semantic_scores<S: Store + ?Sized>(
+    store: &S,
+    query: &LessonQuery,
+) -> Result<(HashMap<String, f32>, bool)> {
+    let k = query.limit.saturating_mul(10).clamp(30, 100);
+    let (scored, calibrated) = match store
+        .search_dense_scores(&query.tenant_id, &query.symptom, k)
+        .await
+    {
+        Ok(Some(dense)) => (dense, true),
+        Ok(None) => match store
+            .search_with_scores(&query.tenant_id, &query.symptom, k)
+            .await
+        {
+            Ok(scored) => (scored, score_is_exact(store.retrieval_mode())),
+            Err(error) if is_unsupported_store_capability(&error) => {
+                return Ok((HashMap::new(), false));
+            }
+            Err(error) => return Err(error),
+        },
+        Err(error) if is_unsupported_store_capability(&error) => {
+            return Ok((HashMap::new(), false));
+        }
+        Err(error) => return Err(error),
+    };
+    let chunk_ids = scored
+        .iter()
+        .map(|(chunk, _)| chunk.chunk_id.clone())
+        .collect::<Vec<_>>();
+    let artifacts = store
+        .resolve_artifacts_for_chunks(&query.tenant_id, &chunk_ids)
+        .await?;
+    let mut scores: HashMap<String, f32> = HashMap::new();
+    for (chunk, score) in scored {
+        if let Some(artifact) = artifacts.get(&chunk.chunk_id.to_string()) {
+            let best = scores.entry(artifact.artifact_id.clone()).or_insert(score);
+            *best = best.max(score);
+        }
+    }
+    Ok((scores, calibrated))
 }
 
 async fn candidate_lessons<S: Store + ?Sized>(
@@ -225,14 +409,22 @@ enum ConditionMatch {
     Mismatch,
 }
 
+/// Compare the conditions of a lesson with the query. An explicit `machine`
+/// compares exactly, as `tool` and `version` do. Without one, the preferred
+/// machine confirms a lesson of that machine; a lesson of another machine is
+/// excluded with `strict` and unverified otherwise.
 fn conditions_match(lesson: &ConditionalLesson, query: &LessonQuery) -> ConditionMatch {
     let mut unknown = Vec::new();
+    if let Some(required) = lesson.applicability.machine.as_deref() {
+        match (query.machine.as_deref(), query.prefer_machine.as_deref()) {
+            (Some(actual), _) if required != actual => return ConditionMatch::Mismatch,
+            (Some(_), _) => {}
+            (None, Some(host)) if machine_matches_host(required, host) => {}
+            (None, Some(_)) if query.strict => return ConditionMatch::Mismatch,
+            (None, _) => unknown.push("machine".to_string()),
+        }
+    }
     for (field, required, actual) in [
-        (
-            "machine",
-            lesson.applicability.machine.as_deref(),
-            query.machine.as_deref(),
-        ),
         (
             "tool",
             lesson.applicability.tool.as_deref(),
@@ -267,7 +459,7 @@ fn lexical_overlap(query: &HashSet<String>, terms: &[String]) -> usize {
     query.intersection(&lesson_tokens).count()
 }
 
-fn lexical_tokens(text: &str) -> HashSet<String> {
+pub(super) fn lexical_tokens(text: &str) -> HashSet<String> {
     text.split(|character: char| !character.is_alphanumeric())
         .filter(|token| token.len() > 1)
         .map(str::to_lowercase)

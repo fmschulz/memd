@@ -413,6 +413,7 @@ pub(super) async fn run_session_start_inner<S: Store>(
             // cannot dominate project startup context.
             global_limit: 2,
             lesson_limit: 3,
+            host: super::provenance::origin_host(),
             candidate_k: 40,
             explain_output: None,
             // A session below its repository's root shows the repository's

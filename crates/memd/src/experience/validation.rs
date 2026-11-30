@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use super::outcome::{state_envelope, state_related_ids};
 use super::{
     lesson_from_event, CheckReceipt, ConditionalLesson, ExperienceEvent, LessonApplicability,
     LessonEvidence, ObservedCheck, SourceFingerprintCoverage, OBSERVED_CHECK_STATUS, ROLE_ATTEMPT,
@@ -165,7 +166,11 @@ pub(crate) fn problem_id(event: &ExperienceEvent) -> Option<&str> {
     match event {
         ExperienceEvent::Problem { .. } => None,
         ExperienceEvent::Attempt { problem_id, .. }
-        | ExperienceEvent::Correction { problem_id, .. } => Some(problem_id),
+        | ExperienceEvent::Correction { problem_id, .. }
+        | ExperienceEvent::Outcome { problem_id, .. }
+        | ExperienceEvent::OutcomeSync { problem_id, .. }
+        | ExperienceEvent::Retire { problem_id, .. }
+        | ExperienceEvent::Unretire { problem_id } => Some(problem_id),
         ExperienceEvent::Check(_) | ExperienceEvent::ObservedCheck(_) => None,
         ExperienceEvent::Lesson(lesson) => Some(&lesson.problem_id),
     }
@@ -338,6 +343,21 @@ pub(crate) fn validate_case(artifacts: &[TaskArtifact]) -> Result<()> {
                     )));
                 }
             }
+            ExperienceEvent::Outcome { lesson_id, .. } => {
+                if let Some(lesson_id) = lesson_id {
+                    let target = ensure_ref(&by_id, lesson_id, "lesson", artifact)?;
+                    if lesson_from_event(required_event(target)?).is_none() {
+                        return Err(validation(format!(
+                            "outcome '{}' targets a non-lesson artifact",
+                            artifact.artifact_id
+                        )));
+                    }
+                }
+            }
+            // The loop above checked that these name the problem of the case.
+            ExperienceEvent::OutcomeSync { .. }
+            | ExperienceEvent::Retire { .. }
+            | ExperienceEvent::Unretire { .. } => {}
         }
     }
     Ok(())
@@ -476,6 +496,23 @@ pub(crate) fn validate_artifact_shape(artifact: &TaskArtifact) -> Result<()> {
                     Some("supersedes_lesson"),
                 )
             }
+            ExperienceEvent::Outcome { problem_id, .. }
+            | ExperienceEvent::OutcomeSync { problem_id, .. }
+            | ExperienceEvent::Retire { problem_id, .. }
+            | ExperienceEvent::Unretire { problem_id } => {
+                require_text("problem_id", problem_id)?;
+                if let ExperienceEvent::Retire { reason, .. } = event {
+                    require_text("reason", reason)?;
+                }
+                let envelope = state_envelope(event).expect("arm matched a state event");
+                (
+                    ArtifactKind::TaskProgress,
+                    envelope.role,
+                    envelope.status,
+                    Some(problem_id.as_str()),
+                    Some(envelope.relation),
+                )
+            }
         };
     if artifact.artifact_kind != expected_kind
         || artifact.artifact_role.as_deref() != Some(expected_role)
@@ -531,6 +568,10 @@ pub(crate) fn validate_artifact_shape(artifact: &TaskArtifact) -> Result<()> {
             ids.push(supersedes_id.clone());
             ids
         }
+        ExperienceEvent::Outcome { .. }
+        | ExperienceEvent::OutcomeSync { .. }
+        | ExperienceEvent::Retire { .. }
+        | ExperienceEvent::Unretire { .. } => state_related_ids(event),
     };
     expected_related.sort();
     expected_related.dedup();

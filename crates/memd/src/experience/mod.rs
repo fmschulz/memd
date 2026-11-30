@@ -1,9 +1,12 @@
 //! Typed, causal experience records stored in canonical task artifacts.
 
+mod batch;
 mod bundle;
 mod note;
+mod outcome;
 mod recall;
 mod recent;
+mod reflect;
 mod validation;
 
 use std::collections::{BTreeMap, HashSet};
@@ -18,10 +21,19 @@ use crate::task_memory::{
 };
 use crate::types::{ProjectId, PromotionState, TenantId};
 
+pub use batch::{record_cases_jsonl, BatchError, BatchReport};
 pub use bundle::{export_bundle, import_bundle, ExperienceBundleV1, ImportReport};
 pub use note::{record_case, CaseCheck, CaseFile, CheckMethod, NoteOutcome, MAX_CASE_BYTES};
-pub use recall::{retrieve_lessons, ApplicableLesson, LessonQuery, LessonRecall, RecallAbstention};
-pub use recent::{recent_lessons, LessonSkip, RecentLesson, LESSON_WINDOW, MAX_CASE_ARTIFACTS};
+pub use outcome::{record_outcome, retire_case, OutcomeRecorded, RetireOutcome};
+pub use recall::{
+    retrieve_lessons, ApplicableLesson, LessonQuery, LessonRecall, RecallAbstention,
+    SEMANTIC_MIN_SCORE,
+};
+pub use recent::{
+    recent_host_lessons, recent_lessons, HostLesson, LessonSkip, RecentLesson, HOST_LESSON_WINDOW,
+    LESSON_WINDOW, MAX_CASE_ARTIFACTS,
+};
+pub use reflect::{reflect, ReflectCase, ReflectQuery, Reflection};
 pub(crate) use validation::{
     attempt_ordinal, current_attempt, current_lesson_heads, event_time, problem_id, required_event,
     sort_artifacts, validate_artifact_shape, validate_case, validation,
@@ -36,6 +48,9 @@ const ROLE_ATTEMPT: &str = "experience_attempt";
 const ROLE_CHECK: &str = "experience_check";
 const ROLE_LESSON: &str = "experience_lesson";
 const ROLE_CORRECTION: &str = "experience_correction";
+const ROLE_OUTCOME: &str = "experience_outcome";
+const ROLE_OUTCOME_SYNC: &str = "experience_outcome_sync";
+const ROLE_RETIREMENT: &str = "experience_retirement";
 const OBSERVED_CHECK_STATUS: &str = "observed";
 
 /// Context captured by the caller that records an experience event.
@@ -104,6 +119,86 @@ pub enum ExperienceEvent {
         supersedes_id: String,
         replacement: ConditionalLesson,
     },
+    /// One reuse of the case in this store, and how it went.
+    Outcome {
+        problem_id: String,
+        /// The current lesson when the outcome was recorded, if the case had
+        /// exactly one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lesson_id: Option<String>,
+        outcome: ExperienceOutcomeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Outcome counts that an external exchange reports for the case. The
+    /// newest one is the baseline; it stands for no single session.
+    OutcomeSync {
+        problem_id: String,
+        counts: OutcomeCounts,
+    },
+    /// The case is no longer recommended.
+    Retire {
+        problem_id: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superseded_by: Option<String>,
+    },
+    /// The case is recommended again.
+    Unretire {
+        problem_id: String,
+    },
+}
+
+/// How one reuse of a case went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperienceOutcomeKind {
+    Helped,
+    Failed,
+    NotApplicable,
+}
+
+impl ExperienceOutcomeKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Helped => "helped",
+            Self::Failed => "failed",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+/// How often a case was reused, by result.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeCounts {
+    #[serde(default)]
+    pub helped: u64,
+    #[serde(default)]
+    pub failed: u64,
+    #[serde(default)]
+    pub not_applicable: u64,
+}
+
+impl OutcomeCounts {
+    /// True when the case has no recorded reuse.
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `helped - 2 * failed`: one failure outweighs one success.
+    pub fn net_helped(&self) -> i64 {
+        let signed = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
+        signed(self.helped).saturating_sub(signed(self.failed).saturating_mul(2))
+    }
+}
+
+/// Why and when a case was retired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retirement {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    pub retired_at_ms: i64,
 }
 
 /// How a lesson's supporting check was established.
@@ -267,6 +362,12 @@ pub struct ExperienceCase {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lesson_conflicts: Vec<Vec<String>>,
     pub resolution_state: ExperienceResolutionState,
+    /// Local outcome events plus the newest synced baseline.
+    #[serde(default, skip_serializing_if = "OutcomeCounts::is_zero")]
+    pub outcomes: OutcomeCounts,
+    /// Set while the newest retire event has no later unretire event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<Retirement>,
 }
 
 impl ExperienceCase {
@@ -548,9 +649,19 @@ pub async fn resolve_case<S: Store + ?Sized>(
         )));
     }
 
-    let mut events = store
+    let events = store
         .list_task_artifacts(tenant_id, &problem.task_id)
-        .await?
+        .await?;
+    case_from_events(problem, events)
+}
+
+/// Build the current view of a case from its problem and the artifacts of its
+/// task. Artifacts without an experience event are ignored.
+pub(crate) fn case_from_events(
+    problem: TaskArtifact,
+    events: Vec<TaskArtifact>,
+) -> Result<ExperienceCase> {
+    let mut events = events
         .into_iter()
         .filter(|artifact| artifact.experience.is_some())
         .collect::<Vec<_>>();
@@ -586,6 +697,7 @@ pub async fn resolve_case<S: Store + ?Sized>(
     } else {
         ExperienceResolutionState::Resolved
     };
+    let state = outcome::case_state(&events);
 
     Ok(ExperienceCase {
         problem,
@@ -593,6 +705,8 @@ pub async fn resolve_case<S: Store + ?Sized>(
         current_lessons,
         lesson_conflicts,
         resolution_state,
+        outcomes: state.total(),
+        retired: state.retired,
     })
 }
 
@@ -713,6 +827,7 @@ async fn record_lesson<S: Store + ?Sized>(
     artifact.artifact_role = Some(ROLE_LESSON.to_string());
     artifact.reply_to_artifact_id = Some(lesson.supporting_check_id.clone());
     artifact.relation_kind = Some("learned_from_check".to_string());
+    artifact.goal = problem.summary.clone();
     artifact.summary = Some(lesson.guidance.clone());
     artifact.what_worked = vec![lesson.guidance.clone()];
     artifact.related_artifact_ids = validation::lesson_related_ids(&lesson);
@@ -771,6 +886,7 @@ async fn record_correction<S: Store + ?Sized>(
     artifact.artifact_role = Some(ROLE_CORRECTION.to_string());
     artifact.reply_to_artifact_id = Some(supersedes_id.clone());
     artifact.relation_kind = Some("supersedes_lesson".to_string());
+    artifact.goal = problem.summary.clone();
     artifact.summary = Some(replacement.guidance.clone());
     artifact.what_worked = vec![replacement.guidance.clone()];
     artifact.related_artifact_ids = {

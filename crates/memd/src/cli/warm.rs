@@ -26,11 +26,11 @@ use super::report::{cli_report_rendered, ReportOptions};
 use super::{
     apply_search_reranker, cli_add_rendered, cli_agent_context_payload, cli_call_tool,
     cli_delete_rendered, cli_import_omf_rendered, cli_search_payload, finalize_search_episode,
-    parse_call_arguments, render_agent_context, render_search_payload, unwrap_content_payload,
+    parse_call_arguments, render_agent_context, render_call_result, render_search_payload,
     write_cli_log, write_rendered, CliAddRenderOptions,
 };
 
-const WARM_WIRE_PROTOCOL: &str = "6";
+const WARM_WIRE_PROTOCOL: &str = "7";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -798,8 +798,7 @@ async fn execute_warm_wire_command<S: Store>(
             let value = cli_call_tool(store, tenant_manager, &tool, arguments)
                 .await
                 .map_err(|e| MemdError::ProtocolError(e.to_string()))?;
-            let payload = unwrap_content_payload(value.clone()).unwrap_or(value);
-            Ok((serde_json::to_string_pretty(&payload)? + "\n", None))
+            Ok((render_call_result(value)?, None))
         }
         WarmWireCommand::Report {
             tenant_id,

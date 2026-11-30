@@ -175,11 +175,46 @@ sandbox.
 
 ## Recall checks applicability before returning guidance
 
-`experience find` searches current lessons in the requested tenant. Symptom
-matching uses lexical overlap after removing common words. Machine,
-tool, and version conditions use exact string equality. The CLI defaults the
-target machine to its own hostname; a missing required tool or version causes
-an explicit abstention. Unspecified lesson conditions impose no restriction.
+`experience find` searches current lessons in the requested tenant. A lesson
+matches the query by shared words or by calibrated semantic similarity:
+
+- **Lexical overlap:** after common words are removed, each query word found in
+  the lesson's symptom terms counts 2 and each one found in its guidance counts
+  1. The sum is `lexical_score`.
+- **Calibrated semantic similarity:** lesson projections embed the problem
+  statement, symptom terms, applicability tags, and guidance. When the store has
+  a dense embedding index, `experience find` queries raw un-normalized cosine
+  similarity directly (avoiding hybrid reranker normalization where unrelated
+  queries score near 1.0) and admits zero-lexical-overlap paraphrases at
+  `semantic_score >= 0.45` while abstaining on unrelated queries. On stores
+  without embeddings (`--in-memory` or `text_fallback`), exact substring matches
+  (score 1.0) admit a lesson at `>= 0.5`; `bm25-only` scores rank lexical
+  matches without admitting zero-overlap rows.
+
+Write the distinctive words of an error into `symptoms` when you record a case;
+lexical overlap and dense embeddings reinforce each other.
+
+Machine, tool, and version conditions use exact string equality. A lesson that
+states another value than the one you pass is left out. A condition that the
+lesson states and you do not pass does not block the lesson: it is named in
+`unverified_conditions`, and you decide whether the lesson fits. With
+`--strict`, such a lesson makes recall abstain with
+`unknown_required_condition`, as every release up to 1.10.1 did. Lesson
+conditions that are not stated impose no restriction.
+
+The CLI does not filter by the calling machine. It passes the host name as a
+preference: a lesson recorded for that machine has its `machine` condition
+confirmed, and a lesson for another machine stays in the result with `machine`
+unverified. So a lesson that was recorded on one machine and copied to another
+is still found. With `--strict`, the calling machine stands in for `--machine`
+and filters again. An explicit `--machine` always filters.
+
+Matches are ordered by: tool and version confirmed before unverified; then the
+sum of `lexical_score` and `semantic_score` (the word score decides, and the
+search score separates lessons with close word scores); then lessons of the calling
+machine; then `helped - 2 * failed` of the case; then the newest lesson.
+Retired cases are left out unless you pass `--include-retired`. `--human`
+prints the same result as a short text list.
 
 Lessons from the requested project always qualify. Lessons from another
 project qualify when the lesson has `visibility: "shared"`; pass
@@ -190,11 +225,89 @@ only the shared lessons and corrections and the checks that support them. It
 also gets the problem, every attempt, and the other checks with their
 receipts, so share only guidance that suits that.
 Recall returns `matches`, or `abstain` with `no_match`,
-`unknown_required_condition`, or `conflict`. It does not run stored commands.
+`unknown_required_condition` (only with `--strict`), or `conflict`. Conflicting
+current lessons abstain in both modes. Recall does not run stored commands.
 Ordinary hybrid `search` can still return projected case text as a candidate;
 use `experience find` when applicability and correction handling are required.
 
+## Outcomes, retirement, and reflection
+
+After you reuse a case, say how it went:
+
+```bash
+memd experience outcome PROBLEM_ID --helped          # or --failed, --not-applicable
+memd experience retire PROBLEM_ID --reason "fixed upstream" --superseded-by REF
+memd experience reflect --human
+```
+
+`outcome` appends one event to the case. `retire` appends one too, and from
+then on `find`, `Recent Lessons`, and `Host Gotchas` leave the case out. Both
+work on a case of another project when it has a shared lesson, the same rule
+as `get`. Nothing is rewritten or deleted: `get` shows every event, and
+`find --include-retired` still returns a retired lesson with its reason.
+
+A case has two sources of counts. Each `outcome` call in this store counts
+once. An external exchange can also report counts for the whole fleet through
+a batch envelope (below); the newest such report is the baseline. The
+`outcomes` of a case are the local events plus the baseline. Report a reuse in
+one place only, or it counts twice. The newest retire or unretire event, in
+the order the store created them, decides whether the case is retired.
+
+These events are stored with the case and never get a searchable row, so they
+cannot appear in `memd search` results. A memd release up to 1.10.1 cannot
+read a case that holds one, so upgrade every memd that opens the same store.
+
+`reflect` reads the cases of the project and the cases other projects share
+(`--project-only` leaves those out) and writes nothing. A case counts when it
+has a current lesson.
+
+| Field | Meaning |
+| --- | --- |
+| `promote_candidates` | Active cases with `helped` of at least `--min-helped` (default 5), or in a cluster of two or more. Ordered by `helped - 2 * failed`, then cluster size, then newest. These are worth moving into durable project guidance. |
+| `failing_cases` | Active cases with at least one `failed` reuse, most failures first. Correct or retire them. |
+| `active_count`, `retired_count` | Cases that are not retired, and retired cases. |
+| `executed_count`, `unverified_observed_count` | Active cases by the evidence of their lesson. |
+| `zero_reuse_count` | Active cases without any outcome. |
+
+Two cases are in one cluster when they state the same tool and machine (at
+least one of the two) and share at least half of the symptom words of the
+shorter list. Each list entry names its `cluster_size` and
+`similar_problem_ids`.
+
+## Batch ingest
+
+`experience note FILE --jsonl` stores many cases in one run, so a sync of many
+cases starts one process instead of one for each case. Each line is a case
+file, or an envelope that adds what an exchange knows about the case:
+
+```json
+{"case": {"problem": "...", "symptoms": ["..."], "fix": "...", "check": {"method": "observed", "result": "..."}},
+ "shared_id": "EXP-17", "project": "pipelines",
+ "outcomes": {"helped": 7, "failed": 0, "not_applicable": 0},
+ "retired": {"reason": "fixed upstream", "superseded_by": "EXP-21"}}
+```
+
+(One envelope is one line; it is wrapped here to fit the page.) Only `case` is
+required. `project` records the case in that project instead of the project
+of the call. `outcomes` replaces the baseline of the case. `retired` takes an
+object to retire the case, `false` to make it active again, and `null` or no
+field to leave it as it is.
+
+A line whose `shared_id` the tenant already stores, in any project, never adds
+a second case, and the stored text is not compared. Only a changed baseline or
+retirement state is written. A line without a `shared_id` follows the replay
+rule of a single `note`. The summary counts `processed`, `created`, `updated`
+(a stored case got a new baseline or state), `replayed` (nothing changed) and
+`failed` lines, and lists each failed line with its number and error. A failed
+line does not stop the run and the exit status stays 0. Add `--compact` to
+write one searchable row for each new case.
+
 ## Reuse and success are separate observations
+
+The counts above are reports by the agent that reused a case. They rank
+lessons within `find` and `Host Gotchas`; they do not feed the retrieval
+ranking of `memd search`.
+
 
 The passive Codex outcome scanner records `observed_used` when it recognizes a
 retrieved item in a later tool action. That observation carries no success
@@ -219,8 +332,9 @@ The versioned `memd-experience` bundle preserves canonical artifact IDs,
 timestamps, provenance, attempts, checks, lessons, and corrections. Import
 validates the causal history, scope, envelope, and collisions before writing.
 An exact replay inserts nothing. Search projections are regenerated and may
-have different chunk IDs; retrieval episodes and outcome events are not part
-of this bundle. OMF remains the separate interchange for raw memory chunks.
+have different chunk IDs. The outcome and retirement events of a case travel in
+the bundle and get no row; the retrieval episodes and task outcomes of
+`memd outcome` are not part of it. OMF remains the separate interchange for raw memory chunks.
 
 Import does not retarget tenants or projects, execute argv, authenticate the
 origin, or promote trust. A storage failure during a multi-artifact import may

@@ -36,9 +36,15 @@ After the project facts, a `Recent Lessons` block lists up to 3 current
 lessons of the project, newest first by creation time (`--lesson-limit N`, maximum 10, 0 turns
 it off). Each shows the guidance, when it applies (symptom terms, tool,
 version, machine), the evidence label (`observed` or `executed`), and the case
-ID. A superseded lesson, a case with conflicting lessons, and lessons of other
-projects do not appear. For a symptom not listed, run
+ID. A superseded lesson, a retired case, a case with conflicting lessons, and
+lessons of other projects do not appear. For a symptom not listed, run
 `memd experience find "<error words>"`.
+
+A `Host Gotchas` block follows when shared lessons name the machine you are
+on in their `machine` condition. It lists up to 3 of them from any project of
+the tenant, the most helpful first, with their `helped` and `failed` counts.
+A lesson for `dori:ln009` shows on the hosts `ln009` and `dori`. Retired
+cases and cases already in `Recent Lessons` do not appear.
 
 Explicit priority, durable categories, freshness, and verified outcomes affect
 ranking. Retrieval exposure alone is not proof of usefulness. Source inspection,

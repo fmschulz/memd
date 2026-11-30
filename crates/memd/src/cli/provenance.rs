@@ -26,6 +26,12 @@ const TASK_PROVENANCE_TOOLS: &[&str] = &[
     "artifact.verification",
 ];
 
+/// Name of the machine the process runs on, when it can be read.
+pub(super) fn origin_host() -> Option<String> {
+    command_text("hostname", &[])
+        .or_else(|| nonempty_env("HOSTNAME").or_else(|| nonempty_env("COMPUTERNAME")))
+}
+
 /// Capture the calling process's execution context.
 ///
 /// Capture is deliberately allowlisted. It reads native identifiers and the
@@ -65,8 +71,7 @@ pub fn capture_execution_context(cwd: &Path) -> ExecutionContext {
         native_thread_id,
         native_agent_id: None,
         native_parent_id: None,
-        origin_host: command_text("hostname", &[])
-            .or_else(|| nonempty_env("HOSTNAME").or_else(|| nonempty_env("COMPUTERNAME"))),
+        origin_host: origin_host(),
         repo_root,
         repo_revision,
         repo_dirty,
@@ -195,7 +200,12 @@ fn enrich_operation_arguments_with_task(
     let task_provenance = TASK_PROVENANCE_TOOLS.contains(&tool);
     let experience_provenance = matches!(
         tool,
-        "experience.record" | "experience.record_check" | "experience.note"
+        "experience.record"
+            | "experience.record_check"
+            | "experience.note"
+            | "experience.note_batch"
+            | "experience.outcome"
+            | "experience.retire"
     );
     if task_provenance || experience_provenance {
         insert_if_absent(

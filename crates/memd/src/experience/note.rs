@@ -185,7 +185,18 @@ fn is_condition_key(key: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-fn validate_shared_id(id: &str) -> Result<()> {
+/// The ID of the case in an external exchange, from the `agentdash:<id>`
+/// provenance that [`record_case`] stores.
+pub(super) fn shared_id_of(artifact: &TaskArtifact) -> Option<String> {
+    artifact
+        .provenance
+        .uri
+        .as_deref()
+        .and_then(|uri| uri.strip_prefix(SHARED_ID_PREFIX))
+        .map(str::to_string)
+}
+
+pub(super) fn validate_shared_id(id: &str) -> Result<()> {
     let mut bytes = id.bytes();
     let valid = id.len() <= 80
         && bytes

@@ -658,7 +658,7 @@ fn render_memory_md_caps_long_takeaway_text() {
         sources: BTreeSet::from(["scan".to_string()]),
     };
     let state = make_project_state();
-    let rendered = render_memory_md(&state, &[takeaway], &[], &[]);
+    let rendered = render_memory_md(&state, &[takeaway], &[], &[], &[]);
     assert!(rendered.contains("## Project Fact Library"));
     assert!(rendered.contains("chunk-a"));
     assert!(rendered.contains("..."));
@@ -679,7 +679,7 @@ fn render_memory_md_omits_empty_global_section() {
         sources: BTreeSet::from(["scan".to_string()]),
     };
     let state = make_project_state();
-    let rendered = render_memory_md(&state, &[takeaway], &[], &[]);
+    let rendered = render_memory_md(&state, &[takeaway], &[], &[], &[]);
     assert!(rendered.contains("## Project Fact Library"));
     assert!(!rendered.contains("## Machine-Wide Fact Library"));
 }
@@ -712,7 +712,7 @@ fn render_memory_md_groups_takeaways_by_signal_category() {
     command.priority = 60.0;
 
     let state = make_project_state();
-    let rendered = render_memory_md(&state, &[command, fix, decision], &[], &[]);
+    let rendered = render_memory_md(&state, &[command, fix, decision], &[], &[], &[]);
 
     assert!(rendered.contains("### Decisions"));
     assert!(rendered.contains("### Validated Fixes"));
@@ -1310,6 +1310,7 @@ async fn memory_md_for_tenant(project_dir: &Path, tenant_id: Option<&str>) -> Re
             project_limit: 10,
             global_limit: 2,
             lesson_limit: 3,
+            host: None,
             candidate_k: 40,
             explain_output: None,
             repo_dir: None,

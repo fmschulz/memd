@@ -145,6 +145,18 @@ async fn refresh_digest<S: Store>(
     project: &str,
     lesson_limit: usize,
 ) -> (Value, String, Value) {
+    refresh_digest_on_host(store, project_dir, repo_dir, project, lesson_limit, None).await
+}
+
+/// [`refresh_digest`] on a machine with a known name.
+async fn refresh_digest_on_host<S: Store>(
+    store: &S,
+    project_dir: &Path,
+    repo_dir: Option<PathBuf>,
+    project: &str,
+    lesson_limit: usize,
+    host: Option<&str>,
+) -> (Value, String, Value) {
     let explain = project_dir.join("explain.json");
     let result = refresh_memory_md_with_health(
         store,
@@ -157,6 +169,7 @@ async fn refresh_digest<S: Store>(
             project_limit: 10,
             global_limit: 10,
             lesson_limit,
+            host: host.map(str::to_string),
             candidate_k: 40,
             explain_output: Some(explain.clone()),
             repo_dir,

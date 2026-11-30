@@ -266,6 +266,9 @@ async fn lessons_require_complete_successful_receipts_and_exact_conditions() {
             version: Some("1.98.0".to_string()),
             include_shared: true,
             limit: 5,
+            strict: true,
+            include_retired: false,
+            prefer_machine: None,
         },
     )
     .await
@@ -1074,6 +1077,12 @@ async fn recall<S: Store>(
             version: version.map(str::to_string),
             include_shared,
             limit: 5,
+            // The checks in this file pin the strict contract: a condition
+            // the query leaves out makes recall abstain. The default mode is
+            // covered in `experience_reuse.rs`.
+            strict: true,
+            include_retired: false,
+            prefer_machine: None,
         },
     )
     .await

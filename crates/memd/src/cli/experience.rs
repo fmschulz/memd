@@ -10,7 +10,8 @@ use serde_json::{json, Value};
 use super::CliCommand;
 use crate::error::{MemdError, Result};
 use crate::experience::{
-    self, CaseFile, CheckReceipt, ExperienceBundleV1, ExperienceContext, RecordEvent,
+    self, CaseFile, CheckReceipt, ExperienceBundleV1, ExperienceContext, ExperienceOutcomeKind,
+    LessonQuery, RecordEvent, ReflectQuery,
 };
 use crate::store::Store;
 use crate::types::{ProjectId, TenantId};
@@ -45,17 +46,27 @@ pub enum ExperienceCommand {
         /// lesson.
         #[arg(long)]
         compact: bool,
+        /// Read JSON Lines: each line is a case, or an envelope with `case`
+        /// and optional `shared_id`, `project`, `outcomes` and `retired`.
+        /// All lines are stored in one run and a JSON summary is printed.
+        #[arg(long, conflicts_with_all = ["emit", "shared_id"])]
+        jsonl: bool,
     },
     /// Read a problem and its attempts, checks, and current lessons.
     ///
     /// A case from another project is readable when it has a shared lesson.
     Get { problem_id: String },
-    /// Find current lessons whose conditions match the target environment.
+    /// Find current lessons that share words with an error description.
+    ///
+    /// The hybrid search score of the store ranks the matches.
     ///
     /// Lessons that other projects share are included unless `--project-only`.
+    /// A lesson for another `--machine`, `--tool` or `--version` is left out.
+    /// A condition you do not pass is listed in `unverified_conditions`.
     Find {
         query: String,
-        /// Target machine; defaults to the calling machine.
+        /// Keep only lessons for this machine or for any machine. Without it,
+        /// lessons of the calling machine rank first and none is left out.
         #[arg(long)]
         machine: Option<String>,
         #[arg(long)]
@@ -67,6 +78,58 @@ pub enum ExperienceCommand {
         project_only: bool,
         #[arg(short, long, default_value_t = 5)]
         limit: usize,
+        /// Abstain when a lesson states a condition that you did not pass.
+        /// The calling machine then stands in for `--machine`.
+        #[arg(long)]
+        strict: bool,
+        /// Also return lessons of retired cases.
+        #[arg(long)]
+        include_retired: bool,
+        /// Print a short text list instead of JSON.
+        #[arg(long)]
+        human: bool,
+    },
+    /// Record how one reuse of a case went.
+    #[command(group(clap::ArgGroup::new("result").required(true)))]
+    Outcome {
+        problem_id: String,
+        /// The lesson solved the problem.
+        #[arg(long, group = "result")]
+        helped: bool,
+        /// The lesson was applied and did not solve the problem.
+        #[arg(long, group = "result")]
+        failed: bool,
+        /// The lesson did not fit the situation.
+        #[arg(long, group = "result")]
+        not_applicable: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Retire a case, so `find` and `memory.md` stop showing its lessons.
+    Retire {
+        problem_id: String,
+        #[arg(long)]
+        reason: String,
+        /// The case or document that replaces this one.
+        #[arg(long)]
+        superseded_by: Option<String>,
+    },
+    /// Review the stored cases: promote candidates, failing cases, counts.
+    ///
+    /// Cases that other projects share are included unless `--project-only`.
+    Reflect {
+        /// Consider only cases recorded in this project.
+        #[arg(long)]
+        project_only: bool,
+        /// `helped` count from which a case is a promote candidate.
+        #[arg(long, default_value_t = 5)]
+        min_helped: u64,
+        /// Most entries in each list.
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+        /// Print a short text report instead of JSON.
+        #[arg(long)]
+        human: bool,
     },
     /// Execute an explicit check locally and store a receipt for one attempt.
     Check {
@@ -102,7 +165,7 @@ impl ExperienceCommand {
     pub(super) fn reads_only(&self) -> bool {
         matches!(
             self,
-            Self::Get { .. } | Self::Find { .. } | Self::Export { .. }
+            Self::Get { .. } | Self::Find { .. } | Self::Export { .. } | Self::Reflect { .. }
         )
     }
 }
@@ -111,7 +174,7 @@ impl ExperienceCommand {
 pub(super) fn is_read_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "experience.get" | "experience.find" | "experience.export"
+        "experience.get" | "experience.find" | "experience.export" | "experience.reflect"
     )
 }
 
@@ -155,6 +218,18 @@ fn read_case(file: &Path) -> Result<CaseFile> {
     CaseFile::parse(&bytes)
 }
 
+/// Read a JSON Lines file of cases. `-` reads stdin. Each line is checked
+/// against the case size limit when it is stored.
+fn read_jsonl(file: &Path) -> Result<String> {
+    let mut text = String::new();
+    if file == Path::new("-") {
+        std::io::stdin().lock().read_to_string(&mut text)?;
+    } else {
+        std::fs::File::open(file)?.read_to_string(&mut text)?;
+    }
+    Ok(text)
+}
+
 /// Convert experience commands to the existing local operation transport.
 ///
 /// Called before warm routing so a check runs in the requesting process.
@@ -181,9 +256,19 @@ pub async fn prepare_experience_command(
         ),
         ExperienceCommand::Note {
             file,
+            compact,
+            jsonl: true,
+            ..
+        } => (
+            "experience.note_batch",
+            json!({"jsonl": read_jsonl(&file)?, "compact": compact}),
+        ),
+        ExperienceCommand::Note {
+            file,
             emit: _,
             shared_id,
             compact,
+            jsonl: false,
         } => (
             "experience.note",
             json!({
@@ -202,20 +287,71 @@ pub async fn prepare_experience_command(
             version,
             project_only,
             limit,
+            strict,
+            include_retired,
+            human,
+        } => (
+            "experience.find",
+            // The calling machine only ranks: as a `machine` filter it would
+            // hide every lesson that was recorded on another machine.
+            json!({
+                "symptom": query,
+                "machine": machine,
+                "prefer_machine": super::provenance::origin_host(),
+                "tool": tool,
+                "version": version,
+                "include_shared": !project_only,
+                "limit": limit,
+                "strict": strict,
+                "include_retired": include_retired,
+                "human": human,
+            }),
+        ),
+        ExperienceCommand::Outcome {
+            problem_id,
+            helped: _,
+            failed,
+            not_applicable,
+            note,
         } => {
-            let context = super::capture_execution_context(&std::env::current_dir()?);
+            let outcome = if failed {
+                ExperienceOutcomeKind::Failed
+            } else if not_applicable {
+                ExperienceOutcomeKind::NotApplicable
+            } else {
+                ExperienceOutcomeKind::Helped
+            };
             (
-                "experience.find",
-                json!({
-                    "symptom": query,
-                    "machine": machine.or(context.origin_host),
-                    "tool": tool,
-                    "version": version,
-                    "include_shared": !project_only,
-                    "limit": limit,
-                }),
+                "experience.outcome",
+                json!({"problem_id": problem_id, "outcome": outcome, "note": note}),
             )
         }
+        ExperienceCommand::Retire {
+            problem_id,
+            reason,
+            superseded_by,
+        } => (
+            "experience.retire",
+            json!({
+                "problem_id": problem_id,
+                "reason": reason,
+                "superseded_by": superseded_by,
+            }),
+        ),
+        ExperienceCommand::Reflect {
+            project_only,
+            min_helped,
+            limit,
+            human,
+        } => (
+            "experience.reflect",
+            json!({
+                "project_only": project_only,
+                "min_helped": min_helped,
+                "limit": limit,
+                "human": human,
+            }),
+        ),
         ExperienceCommand::Check {
             attempt_id,
             evidence,
@@ -277,6 +413,51 @@ struct NoteRequest {
     shared_id: Option<String>,
     #[serde(default)]
     compact: bool,
+}
+
+#[derive(Deserialize)]
+struct NoteBatchRequest {
+    #[serde(flatten)]
+    context: ExperienceContext,
+    jsonl: String,
+    #[serde(default)]
+    compact: bool,
+}
+
+#[derive(Deserialize)]
+struct FindRequest {
+    #[serde(flatten)]
+    query: LessonQuery,
+    #[serde(default)]
+    human: bool,
+}
+
+#[derive(Deserialize)]
+struct OutcomeRequest {
+    #[serde(flatten)]
+    context: ExperienceContext,
+    problem_id: String,
+    outcome: ExperienceOutcomeKind,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RetireRequest {
+    #[serde(flatten)]
+    context: ExperienceContext,
+    problem_id: String,
+    reason: String,
+    #[serde(default)]
+    superseded_by: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReflectRequest {
+    #[serde(flatten)]
+    query: ReflectQuery,
+    #[serde(default)]
+    human: bool,
 }
 
 #[derive(Deserialize)]
@@ -352,9 +533,65 @@ pub(super) async fn call<S: Store>(store: &S, tool: &str, arguments: Value) -> R
             };
             serde_json::to_value(case)?
         }
-        "experience.find" => serde_json::to_value(
-            experience::retrieve_lessons(store, serde_json::from_value(arguments)?).await?,
-        )?,
+        "experience.note_batch" => {
+            let request: NoteBatchRequest = serde_json::from_value(arguments)?;
+            serde_json::to_value(
+                experience::record_cases_jsonl(
+                    store,
+                    request.context,
+                    &request.jsonl,
+                    request.compact,
+                )
+                .await?,
+            )?
+        }
+        "experience.find" => {
+            let request: FindRequest = serde_json::from_value(arguments)?;
+            let tenant_id = request.query.tenant_id.clone();
+            let recall = experience::retrieve_lessons(store, request.query).await?;
+            if request.human {
+                Value::String(
+                    super::experience_human::render_recall(store, &tenant_id, &recall).await?,
+                )
+            } else {
+                serde_json::to_value(recall)?
+            }
+        }
+        "experience.outcome" => {
+            let request: OutcomeRequest = serde_json::from_value(arguments)?;
+            serde_json::to_value(
+                experience::record_outcome(
+                    store,
+                    request.context,
+                    &request.problem_id,
+                    request.outcome,
+                    request.note,
+                )
+                .await?,
+            )?
+        }
+        "experience.retire" => {
+            let request: RetireRequest = serde_json::from_value(arguments)?;
+            serde_json::to_value(
+                experience::retire_case(
+                    store,
+                    request.context,
+                    &request.problem_id,
+                    request.reason,
+                    request.superseded_by,
+                )
+                .await?,
+            )?
+        }
+        "experience.reflect" => {
+            let request: ReflectRequest = serde_json::from_value(arguments)?;
+            let reflection = experience::reflect(store, request.query).await?;
+            if request.human {
+                Value::String(super::experience_human::render_reflection(&reflection))
+            } else {
+                serde_json::to_value(reflection)?
+            }
+        }
         "experience.export" => {
             let request: ExportRequest = serde_json::from_value(arguments)?;
             let bundle =
@@ -414,11 +651,14 @@ mod tests {
             version: None,
             project_only: false,
             limit: 5,
+            strict: false,
+            include_retired: false,
+            human: false,
         }
     }
 
     #[tokio::test]
-    async fn only_find_get_and_export_open_the_store_read_only() {
+    async fn only_find_get_export_and_reflect_open_the_store_read_only() {
         let reads = [
             find(),
             ExperienceCommand::Get {
@@ -426,6 +666,12 @@ mod tests {
             },
             ExperienceCommand::Export {
                 problem_ids: vec!["p".to_string()],
+            },
+            ExperienceCommand::Reflect {
+                project_only: false,
+                min_helped: 5,
+                limit: 20,
+                human: false,
             },
         ];
         let writes = [
@@ -441,6 +687,19 @@ mod tests {
                 emit: false,
                 shared_id: None,
                 compact: false,
+                jsonl: false,
+            },
+            ExperienceCommand::Outcome {
+                problem_id: "p".to_string(),
+                helped: true,
+                failed: false,
+                not_applicable: false,
+                note: None,
+            },
+            ExperienceCommand::Retire {
+                problem_id: "p".to_string(),
+                reason: "obsolete".to_string(),
+                superseded_by: None,
             },
         ];
         for command in reads {
@@ -464,5 +723,56 @@ mod tests {
             warm: WarmMode::Off,
         };
         assert_eq!(write_call.store_access(), StoreAccess::Writer);
+    }
+
+    /// The calling machine must only rank lessons. As the `machine` filter it
+    /// hid every lesson that was recorded on another machine.
+    #[tokio::test]
+    async fn find_passes_the_calling_machine_as_a_preference_not_a_filter() {
+        let arguments = |command| async move {
+            let call = prepare_experience_command(experience(command), Path::new("unused"), true)
+                .await
+                .unwrap();
+            let CliCommand::Call { json, .. } = call else {
+                panic!("find becomes a structured call");
+            };
+            serde_json::from_str::<Value>(&json.unwrap()).unwrap()
+        };
+
+        let flagless = arguments(find()).await;
+        assert!(flagless["machine"].is_null(), "{flagless}");
+        assert_eq!(
+            flagless["prefer_machine"],
+            json!(crate::cli::provenance::origin_host())
+        );
+        assert_eq!(flagless["strict"], false);
+
+        let ExperienceCommand::Find {
+            query,
+            tool,
+            version,
+            project_only,
+            limit,
+            ..
+        } = find()
+        else {
+            unreachable!()
+        };
+        let explicit = arguments(ExperienceCommand::Find {
+            query,
+            machine: Some("dori".to_string()),
+            tool,
+            version,
+            project_only,
+            limit,
+            strict: true,
+            include_retired: true,
+            human: true,
+        })
+        .await;
+        assert_eq!(explicit["machine"], "dori");
+        assert_eq!(explicit["strict"], true);
+        assert_eq!(explicit["include_retired"], true);
+        assert_eq!(explicit["human"], true);
     }
 }

@@ -40,7 +40,7 @@ query-only instruction prefix.
 | Surface | Purpose | Primary CLI commands |
 | --- | --- | --- |
 | Raw memory | Store operational facts and index selected source material for retrieval | `memd add`, `memd search`, `memd get`, `memd stats` |
-| Experience cases | Connect problems, attempts, check receipts, lessons, and corrections; recall only applicable lessons | `memd experience note`, `find`, `get`, `check`, `export`, `import` |
+| Experience cases | Connect problems, attempts, check receipts, lessons, and corrections; recall lessons by error words, ranked with hybrid search, with their open conditions named; count reuse, retire, and review cases | `memd experience note`, `find`, `get`, `check`, `outcome`, `retire`, `reflect`, `export`, `import` |
 | Agent context | Bounded pre-work context + JSON audit logs | `memd agent-context --output .memd/context.md` |
 | Startup memory | Refresh project `memory.md` with scope, health warnings, and ranked facts filtered against repository documents | `memd memory-md`, `memd eval-memory-md` |
 | Usefulness report | Usage-ledger and store self-diagnosis for growth, learning, retrieval, and warnings | `memd report --strict` |
@@ -54,6 +54,8 @@ Use `memd search --mode brief_project|resume_task|find_failures|find_decisions|f
 when retrieval should bias toward persisted digests and canonical summaries.
 Use `--compact` and `--token-budget` to keep agent context small.
 Use memd 1.8.0 or later for experience commands.
+`memd experience find "error words"` needs no other flag: it names the
+conditions it could not confirm instead of withholding the lesson.
 Follow [Record a checked repair](https://fmschulz.github.io/memd/experience-how-to/)
 for a runnable failure, repair, recall, and transfer example. The
 [experience model](https://fmschulz.github.io/memd/experience-memory/) explains

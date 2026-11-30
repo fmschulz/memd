@@ -953,6 +953,31 @@ pub fn build_task_projections(artifact: &TaskArtifact) -> Vec<TaskProjection> {
     if let Some(summary) = artifact.event_summary() {
         summary_lines.push(format!("Summary: {}", summary));
     }
+    if let Some(
+        crate::experience::ExperienceEvent::Lesson(lesson)
+        | crate::experience::ExperienceEvent::Correction {
+            replacement: lesson,
+            ..
+        },
+    ) = artifact.experience.as_ref()
+    {
+        if !lesson.symptom_terms.is_empty() {
+            summary_lines.push(format!("Symptoms: {}", lesson.symptom_terms.join(", ")));
+        }
+        let mut conditions = Vec::new();
+        if let Some(tool) = lesson.applicability.tool.as_deref() {
+            conditions.push(format!("tool={tool}"));
+        }
+        if let Some(version) = lesson.applicability.version.as_deref() {
+            conditions.push(format!("version={version}"));
+        }
+        if let Some(machine) = lesson.applicability.machine.as_deref() {
+            conditions.push(format!("machine={machine}"));
+        }
+        if !conditions.is_empty() {
+            summary_lines.push(format!("Applies when: {}", conditions.join(", ")));
+        }
+    }
     projections.push(build_projection_chunk(
         artifact,
         match artifact.artifact_kind {

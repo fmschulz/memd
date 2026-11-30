@@ -2,7 +2,10 @@
 //! code path, rendered from the lesson itself.
 
 use super::*;
-use crate::experience::{record, ConditionalLesson, LessonEvidence, LessonVisibility, RecordEvent};
+use crate::experience::{
+    record, record_outcome, retire_case, ConditionalLesson, ExperienceOutcomeKind, LessonEvidence,
+    LessonVisibility, RecordEvent,
+};
 use crate::store::MemoryStore;
 
 const T0: i64 = 1_800_000_000_000;
@@ -554,4 +557,147 @@ async fn backdated_lesson_is_still_the_newest() {
         created.windows(2).all(|pair| pair[0] >= pair[1]),
         "{created:?}"
     );
+}
+
+fn host_block(memory_md: &str) -> Option<&str> {
+    let block = memory_md.split("## Host Gotchas\n\n").nth(1)?;
+    Some(block.split("\n## ").next().unwrap_or(block).trim_end())
+}
+
+/// Shared lessons that other projects recorded for this machine are shown
+/// below the project's own lessons, with their reuse counts. A case that is
+/// already a recent lesson, a retired case, and a lesson of another machine
+/// are left out.
+#[tokio::test]
+async fn host_gotchas_show_the_shared_lessons_of_this_machine() {
+    let data = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let store = open_store(data.path());
+    let on_host = json!({"tool": "slurm", "machine": "dori:ln009"});
+    let own = record_lesson(
+        &store,
+        "alpha",
+        "Own problem on the node",
+        "Own fix.",
+        on_host.clone(),
+        T0,
+        "EXP-1",
+    )
+    .await;
+    let plain = record_lesson(
+        &store,
+        "beta",
+        "Module load fails",
+        "Run module purge first.",
+        on_host.clone(),
+        T0 + 100,
+        "EXP-2",
+    )
+    .await;
+    let helped = record_lesson(
+        &store,
+        "gamma",
+        "sbatch rejects the job",
+        "Request the `debug` partition <first>.",
+        on_host.clone(),
+        T0 + 200,
+        "EXP-3",
+    )
+    .await;
+    for kind in [
+        ExperienceOutcomeKind::Helped,
+        ExperienceOutcomeKind::Helped,
+        ExperienceOutcomeKind::Helped,
+        ExperienceOutcomeKind::Failed,
+    ] {
+        record_outcome(
+            &store,
+            experience_context("gamma", T0),
+            &helped.problem_id,
+            kind,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let retired = record_lesson(
+        &store,
+        "beta",
+        "Old problem",
+        "Old fix.",
+        on_host,
+        T0 + 300,
+        "EXP-4",
+    )
+    .await;
+    retire_case(
+        &store,
+        experience_context("beta", T0),
+        &retired.problem_id,
+        "obsolete".to_string(),
+        None,
+    )
+    .await
+    .unwrap();
+    record_lesson(
+        &store,
+        "beta",
+        "Problem elsewhere",
+        "Fix elsewhere.",
+        json!({"machine": "nelli-gpu"}),
+        T0 + 400,
+        "EXP-5",
+    )
+    .await;
+
+    let (result, memory_md, _) =
+        refresh_digest_on_host(&store, project_dir.path(), None, "alpha", 3, Some("ln009")).await;
+
+    let block = host_block(&memory_md).unwrap_or_else(|| panic!("no block:\n{memory_md}"));
+    assert_eq!(
+        block,
+        format!(
+            "1. Request the 'debug' partition \u{2039}first\u{203a}.\n   - when: slow startup; applies to: tool slurm, machine dori:ln009; helped: 3; failed: 1; evidence: observed; case: `{}`; shared: `EXP-3`\n\
+             2. Run module purge first.\n   - when: slow startup; applies to: tool slurm, machine dori:ln009; evidence: observed; case: `{}`; shared: `EXP-2`",
+            helped.problem_id, plain.problem_id
+        )
+    );
+    assert_no_wrapper(block);
+    assert_eq!(result["host_lessons"], 2);
+    // The project's own lesson stays in its own block, which comes first.
+    let recent = self::block(&memory_md).unwrap();
+    assert!(recent.contains(&own.problem_id), "{recent}");
+    assert!(
+        memory_md.find("## Recent Lessons").unwrap() < memory_md.find("## Host Gotchas").unwrap()
+    );
+    // The retired case is not a recent lesson of its project either.
+    let (_, beta_md, beta_explain) =
+        refresh_digest(&store, project_dir.path(), None, "beta", 3).await;
+    assert!(!beta_md.contains("Old fix."), "{beta_md}");
+    let skipped = beta_explain["lessons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["problem_id"] == retired.problem_id.as_str())
+        .unwrap();
+    assert_eq!(skipped["skipped"], "retired");
+
+    // No section without a matching lesson, an unknown machine, or lessons
+    // turned off.
+    for (host, lesson_limit) in [(Some("fw13"), 3), (None, 3), (Some("ln009"), 0)] {
+        let (result, memory_md, _) = refresh_digest_on_host(
+            &store,
+            project_dir.path(),
+            None,
+            "alpha",
+            lesson_limit,
+            host,
+        )
+        .await;
+        assert!(
+            !memory_md.contains("## Host Gotchas"),
+            "{host:?}\n{memory_md}"
+        );
+        assert_eq!(result["host_lessons"], 0);
+    }
 }

@@ -2015,3 +2015,302 @@ fn compact_with_emit_validates_and_stores_nothing() {
     assert_eq!(canonical, example_case());
     assert!(!data_dir.exists(), "--emit must not create the data dir");
 }
+
+fn experience_in(data_dir: &Path, project_dir: &Path, project: &str, args: &[&str]) -> Command {
+    let mut command = note_command(data_dir, project_dir, project, "off");
+    command.args(args);
+    command
+}
+
+/// A case for a machine that is not the one the test runs on.
+fn remote_case() -> Value {
+    let mut case = example_case();
+    case["applies_when"] = json!({"machine": "some-other-machine"});
+    case
+}
+
+/// `find` used to pass the calling machine as the `machine` filter, which
+/// hid every lesson recorded on another machine.
+#[test]
+fn find_without_a_machine_returns_a_lesson_recorded_on_another_machine() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let file = write_case(temp.path(), "case.json", &remote_case());
+    let note = note_case(&data_dir, &project_dir, PROJECT_A, &file, &[]);
+
+    let find = |extra: &[&str]| {
+        let mut command = experience_in(&data_dir, &project_dir, PROJECT_B, &["find", "uv cache"]);
+        command.args(extra);
+        successful_json(command, "experience find").0
+    };
+    let found = find(&[]);
+    assert_eq!(found["status"], "matches", "{found}");
+    assert_eq!(
+        found["lessons"][0]["artifact"]["artifact_id"],
+        note["lesson_id"]
+    );
+    assert_eq!(
+        found["lessons"][0]["unverified_conditions"],
+        json!(["machine"])
+    );
+
+    // `--strict` keeps the old filter, and an explicit machine always filters.
+    assert_eq!(find(&["--strict"])["reason"]["reason"], "no_match");
+    assert_eq!(
+        find(&["--machine", "a-third-machine"])["reason"]["reason"],
+        "no_match"
+    );
+    let exact = find(&["--machine", "some-other-machine", "--strict"]);
+    assert_eq!(exact["status"], "matches", "{exact}");
+    assert!(exact["lessons"][0].get("unverified_conditions").is_none());
+}
+
+/// The `bm25-only` variant returns raw rank scores, far below the semantic
+/// threshold, so a row that only the keyword index matches is no match.
+#[test]
+fn bm25_only_scores_never_match_without_a_shared_word() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let file = write_case(temp.path(), "case.json", &example_case());
+    note_case(&data_dir, &project_dir, PROJECT_A, &file, &[]);
+
+    // The row of the lesson holds its role, which the keyword index finds.
+    let (found, _) = successful_json(
+        experience_in(
+            &data_dir,
+            &project_dir,
+            PROJECT_A,
+            &["find", "experience_lesson"],
+        ),
+        "experience find",
+    );
+    assert_eq!(found["status"], "abstain", "{found}");
+    assert_eq!(found["reason"]["reason"], "no_match");
+}
+
+#[test]
+fn outcome_retire_and_reflect_work_through_the_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let file = write_case(temp.path(), "case.json", &example_case());
+    let note = note_case(
+        &data_dir,
+        &project_dir,
+        PROJECT_A,
+        &file,
+        &["--shared-id", "EXP-17"],
+    );
+    let problem_id = note["problem_id"].as_str().unwrap();
+    let run = |project: &str, args: &[&str]| {
+        successful_json(
+            experience_in(&data_dir, &project_dir, project, args),
+            "experience command",
+        )
+        .0
+    };
+
+    // Exactly one result flag is required.
+    for args in [
+        vec!["outcome", problem_id],
+        vec!["outcome", problem_id, "--helped", "--failed"],
+    ] {
+        failed_output(
+            experience_in(&data_dir, &project_dir, PROJECT_A, &args),
+            "outcome with a wrong number of result flags",
+        );
+    }
+    run(PROJECT_A, &["outcome", problem_id, "--helped"]);
+    run(
+        PROJECT_B,
+        &[
+            "outcome",
+            problem_id,
+            "--helped",
+            "--note",
+            "worked on fw13",
+        ],
+    );
+    run(PROJECT_A, &["outcome", problem_id, "--not-applicable"]);
+    let outcome = run(PROJECT_A, &["outcome", problem_id, "--failed"]);
+    assert_eq!(outcome["outcome"], "failed");
+    assert_eq!(outcome["lesson_id"], note["lesson_id"]);
+    assert_eq!(
+        outcome["outcomes"],
+        json!({"helped": 2, "failed": 1, "not_applicable": 1})
+    );
+
+    let reflection = run(PROJECT_A, &["reflect", "--min-helped", "2"]);
+    assert_eq!(reflection["active_count"], 1, "{reflection}");
+    assert_eq!(reflection["retired_count"], 0);
+    assert_eq!(reflection["unverified_observed_count"], 1);
+    assert_eq!(reflection["zero_reuse_count"], 0);
+    assert_eq!(
+        reflection["promote_candidates"][0]["problem_id"],
+        problem_id
+    );
+    assert_eq!(reflection["promote_candidates"][0]["shared_id"], "EXP-17");
+    assert_eq!(reflection["failing_cases"][0]["outcomes"]["failed"], 1);
+    assert_eq!(
+        run(PROJECT_A, &["reflect"])["promote_candidates"],
+        json!([])
+    );
+
+    // The text views name the case, its conditions, evidence and reuse.
+    let text = |args: &[&str]| {
+        let output = successful_output(
+            experience_in(&data_dir, &project_dir, PROJECT_A, args),
+            "human output",
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let human = text(&["find", "uv cache read-only", "--human"]);
+    assert_eq!(
+        human,
+        format!(
+            "1. set UV_CACHE_DIR to a turn-local directory\n   \
+             problem: uv cache is read-only in the Codex sandbox\n   \
+             case: {problem_id} (shared EXP-17)\n   \
+             when: uv, cache, read-only, os error 30\n   \
+             applies to: tool uv\n   \
+             unverified: tool (pass --tool to check)\n   \
+             evidence: observed; helped 2, failed 1, not applicable 1\n   \
+             match: words 10, search score 0.02\n"
+        )
+    );
+    assert_eq!(
+        text(&["find", "kernel panic", "--human"]),
+        "No lesson matches.\n"
+    );
+    let human = text(&["reflect", "--min-helped", "2", "--human"]);
+    assert!(
+        human.starts_with(
+            "Cases: 1 active, 0 retired. Evidence: 0 executed, 1 observed. Never reused: 0.\n\n\
+             Promote candidates:\n1. set UV_CACHE_DIR to a turn-local directory\n"
+        ),
+        "{human}"
+    );
+    assert!(
+        human.contains("\nFailing cases:\n1. set UV_CACHE_DIR"),
+        "{human}"
+    );
+
+    // Retiring takes the lesson out of `find` and into the retired count.
+    let retired = run(
+        PROJECT_A,
+        &[
+            "retire",
+            problem_id,
+            "--reason",
+            "uv fixed it",
+            "--superseded-by",
+            "EXP-18",
+        ],
+    );
+    assert_eq!(retired["changed"], true);
+    assert_eq!(retired["retired"]["superseded_by"], "EXP-18");
+    let found = run(PROJECT_A, &["find", "uv cache read-only"]);
+    assert_eq!(found["reason"]["reason"], "no_match", "{found}");
+    let found = run(
+        PROJECT_A,
+        &["find", "uv cache read-only", "--include-retired"],
+    );
+    assert_eq!(found["lessons"][0]["retired"]["reason"], "uv fixed it");
+    assert_eq!(found["lessons"][0]["shared_id"], "EXP-17");
+    let reflection = run(PROJECT_A, &["reflect"]);
+    assert_eq!(reflection["active_count"], 0);
+    assert_eq!(reflection["retired_count"], 1);
+    failed_output(
+        experience_in(&data_dir, &project_dir, PROJECT_A, &["retire", problem_id]),
+        "retire without a reason",
+    );
+}
+
+#[test]
+fn note_jsonl_stores_a_batch_in_one_run_and_reports_each_bad_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_dir = temp.path().join("project");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let mut second = example_case();
+    second["problem"] = json!("conda solver stalls on the login node");
+    second["symptoms"] = json!(["conda", "solver", "stalls"]);
+    let lines = [
+        example_case().to_string(),
+        json!({
+            "case": second,
+            "shared_id": "EXP-2",
+            "project": PROJECT_B,
+            "outcomes": {"helped": 4, "failed": 0, "not_applicable": 1},
+            "retired": {"reason": "mamba is the default now"},
+        })
+        .to_string(),
+        "not json".to_string(),
+    ];
+    let file = temp.path().join("cases.jsonl");
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let ingest = |file: &str| {
+        let mut command = experience_in(
+            &data_dir,
+            &project_dir,
+            PROJECT_A,
+            &["note", file, "--jsonl", "--compact"],
+        );
+        command.stdin(Stdio::piped());
+        command
+    };
+
+    let (report, _) = successful_json(ingest(file.to_str().unwrap()), "note --jsonl");
+    assert_eq!(report["processed"], 3, "{report}");
+    assert_eq!(report["created"], 2);
+    assert_eq!(report["failed"], 1);
+    assert_eq!(report["errors"][0]["line"], 3);
+    // Compact: one searchable row for each lesson, none for the sync events.
+    assert_eq!(store_counts(&data_dir).0, 2);
+
+    // The second case went to its envelope's project with its hub state.
+    let (found, _) = successful_json(
+        experience_in(
+            &data_dir,
+            &project_dir,
+            PROJECT_B,
+            &[
+                "find",
+                "conda solver",
+                "--project-only",
+                "--include-retired",
+            ],
+        ),
+        "find the synced case",
+    );
+    let hit = &found["lessons"][0];
+    assert_eq!(hit["shared_id"], "EXP-2", "{found}");
+    assert_eq!(hit["outcomes"]["helped"], 4);
+    assert_eq!(hit["retired"]["reason"], "mamba is the default now");
+
+    // Stdin works too, and the same lines again store nothing.
+    let mut child = ingest("-").stdout(Stdio::piped()).spawn().unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all((lines.join("\n") + "\n").as_bytes())
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["created"], 0, "{report}");
+    assert_eq!(report["replayed"], 2);
+    assert_eq!(store_counts(&data_dir).0, 2);
+
+    // `--jsonl` takes its shared IDs from the lines.
+    let mut command = ingest(file.to_str().unwrap());
+    command.args(["--shared-id", "EXP-9"]);
+    failed_output(command, "note --jsonl with --shared-id");
+}

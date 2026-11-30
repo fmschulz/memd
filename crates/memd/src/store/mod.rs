@@ -576,6 +576,19 @@ pub trait Store: Send + Sync {
         self.search_with_scores(tenant_id, query, k).await
     }
 
+    /// Search using raw dense cosine similarity scores when a dense embedding
+    /// index is available. Returns `Ok(None)` when the backend has no dense
+    /// searcher or its model is unavailable. Unlike hybrid reranked scores,
+    /// raw cosine similarities are not normalized to the best hit of a query.
+    async fn search_dense_scores(
+        &self,
+        _tenant_id: &TenantId,
+        _query: &str,
+        _k: usize,
+    ) -> Result<Option<Vec<(MemoryChunk, f32)>>> {
+        Ok(None)
+    }
+
     /// Coarse retrieval capability, reported in-band via `scope_status`
     /// so agents can tell ranked semantic retrieval from degraded
     /// substring matching. Default matches the `search_with_scores`

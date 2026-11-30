@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
+use super::note::shared_id_of;
 use super::{
-    event_time, lesson_from_event, resolve_case, ConditionalLesson, ExperienceCase,
-    ROLE_CORRECTION, ROLE_LESSON,
+    event_time, lesson_from_event, resolve_case, ConditionalLesson, ExperienceCase, LessonEvidence,
+    LessonVisibility, OutcomeCounts, ROLE_CORRECTION, ROLE_LESSON,
 };
 use crate::error::Result;
 use crate::store::Store;
@@ -31,6 +32,8 @@ pub enum LessonSkip {
     Superseded,
     /// Its case holds conflicting current lessons.
     Conflict,
+    /// Its case is retired.
+    Retired,
     /// The places are full.
     OverLimit,
     /// The case holds more than [`MAX_CASE_ARTIFACTS`] artifacts.
@@ -128,6 +131,7 @@ pub async fn recent_lessons<S: Store + ?Sized>(
             match &cases[&lesson.problem_id] {
                 CaseState::TooLarge => Some(LessonSkip::TooLarge),
                 CaseState::Unresolvable => Some(LessonSkip::Unresolvable),
+                CaseState::Resolved(case) if case.retired.is_some() => Some(LessonSkip::Retired),
                 CaseState::Resolved(case) if !case.lesson_conflicts.is_empty() => {
                     Some(LessonSkip::Conflict)
                 }
@@ -161,4 +165,159 @@ enum CaseState {
     Resolved(Box<ExperienceCase>),
     TooLarge,
     Unresolvable,
+}
+
+/// Shared lessons of one machine that a call resolves, newest first.
+pub const HOST_LESSON_WINDOW: usize = 50;
+
+/// One shared lesson recorded for the current machine.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HostLesson {
+    pub problem_id: String,
+    pub lesson_id: String,
+    /// ID of the case in an external exchange, such as `EXP-17`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_id: Option<String>,
+    pub outcomes: OutcomeCounts,
+    pub created_at_ms: i64,
+    #[serde(skip)]
+    pub lesson: ConditionalLesson,
+}
+
+/// True when a lesson's `machine` condition names `host`: the same name in any
+/// letter case, or a `cluster:node` name of which one part is the short name
+/// of `host` (`dori:ln009` matches the hosts `ln009`, `ln009.example.org` and
+/// `dori`).
+pub(crate) fn machine_matches_host(machine: &str, host: &str) -> bool {
+    let machine = machine.trim().to_lowercase();
+    let host = host.trim().to_lowercase();
+    if machine.is_empty() || host.is_empty() {
+        return false;
+    }
+    let short = |name: &str| name.split('.').next().unwrap_or(name).to_string();
+    let host_short = short(&host);
+    machine == host
+        || machine
+            .split(':')
+            .any(|part| !part.is_empty() && short(part) == host_short)
+}
+
+/// Shared current lessons of the tenant whose `machine` condition names
+/// `host_machine`, from any project, best first: by `helped - 2 * failed`
+/// (not below zero), then executed before observed evidence, then newest.
+///
+/// Lessons of retired or conflicted cases, superseded lessons, and the cases
+/// in `exclude_problem_ids` are left out. One metadata query per role finds
+/// the lessons. Only the [`HOST_LESSON_WINDOW`] newest matching lessons are
+/// resolved, and a case above [`MAX_CASE_ARTIFACTS`] is skipped, so a large
+/// store cannot slow the call down without bound.
+pub async fn recent_host_lessons<S: Store + ?Sized>(
+    store: &S,
+    tenant_id: &TenantId,
+    host_machine: &str,
+    exclude_problem_ids: &[String],
+    limit: usize,
+) -> Result<Vec<HostLesson>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    const HOST_SCAN_LIMIT: usize = HOST_LESSON_WINDOW * 20;
+    let mut found: HashMap<String, TaskArtifact> = HashMap::new();
+    for role in [ROLE_LESSON, ROLE_CORRECTION] {
+        let filters = TaskSearchFilters {
+            artifact_role: Some(role.to_string()),
+            ..Default::default()
+        };
+        let chunk_ids = store
+            .search_task_projection_chunk_ids(tenant_id, &filters, HOST_SCAN_LIMIT)
+            .await?;
+        for artifact in store
+            .resolve_artifacts_for_chunks(tenant_id, &chunk_ids)
+            .await?
+            .into_values()
+        {
+            let on_host = artifact
+                .experience
+                .as_ref()
+                .and_then(lesson_from_event)
+                .is_some_and(|lesson| {
+                    lesson.visibility == LessonVisibility::Shared
+                        && !exclude_problem_ids.contains(&lesson.problem_id)
+                        && lesson
+                            .applicability
+                            .machine
+                            .as_deref()
+                            .is_some_and(|machine| machine_matches_host(machine, host_machine))
+                });
+            if on_host {
+                found.insert(artifact.artifact_id.clone(), artifact);
+            }
+        }
+    }
+    let mut candidates = found.into_values().collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        right
+            .timestamp_created
+            .cmp(&left.timestamp_created)
+            .then_with(|| right.artifact_id.cmp(&left.artifact_id))
+    });
+    candidates.truncate(HOST_LESSON_WINDOW);
+
+    let mut cases: HashMap<String, Option<ExperienceCase>> = HashMap::new();
+    let mut lessons = Vec::new();
+    for artifact in candidates {
+        let Some(lesson) = artifact.experience.as_ref().and_then(lesson_from_event) else {
+            continue;
+        };
+        if !cases.contains_key(&lesson.problem_id) {
+            let size = store
+                .count_task_artifacts(tenant_id, &artifact.task_id)
+                .await?;
+            let case = if size > MAX_CASE_ARTIFACTS {
+                None
+            } else {
+                resolve_case(store, tenant_id, &lesson.problem_id)
+                    .await
+                    .ok()
+            };
+            cases.insert(lesson.problem_id.clone(), case);
+        }
+        let Some(case) = &cases[&lesson.problem_id] else {
+            continue;
+        };
+        let current = case
+            .current_lessons
+            .iter()
+            .any(|current| current.artifact_id == artifact.artifact_id);
+        if case.retired.is_some() || !case.lesson_conflicts.is_empty() || !current {
+            continue;
+        }
+        lessons.push(HostLesson {
+            problem_id: lesson.problem_id.clone(),
+            lesson_id: artifact.artifact_id.clone(),
+            shared_id: shared_id_of(&artifact),
+            outcomes: case.outcomes,
+            created_at_ms: artifact.timestamp_created,
+            lesson: lesson.clone(),
+        });
+    }
+    let net_helped = |lesson: &HostLesson| {
+        lesson
+            .outcomes
+            .helped
+            .saturating_sub(lesson.outcomes.failed.saturating_mul(2))
+    };
+    lessons.sort_by(|left, right| {
+        net_helped(right)
+            .cmp(&net_helped(left))
+            .then_with(|| {
+                let executed =
+                    |lesson: &HostLesson| lesson.lesson.evidence == LessonEvidence::Executed;
+                executed(right).cmp(&executed(left))
+            })
+            .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+            .then_with(|| right.lesson_id.cmp(&left.lesson_id))
+    });
+    lessons.truncate(limit);
+    Ok(lessons)
 }

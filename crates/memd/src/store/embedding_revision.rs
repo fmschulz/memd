@@ -182,7 +182,7 @@ pub(crate) fn prepare_model(
         }
     }
     if stored_model != current || resetting {
-        if read_only || (!backfill && !(resetting && stored_model == current)) {
+        if read_only || !(backfill || resetting && stored_model == current) {
             return Err(MemdError::DenseIndexEmbeddingModelMismatch {
                 path,
                 store_model: if resetting {

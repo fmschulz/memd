@@ -1914,6 +1914,7 @@ pub(super) mod tests {
             emit: false,
             shared_id: None,
             compact: false,
+            jsonl: false,
         };
         for command in [
             add_command(),
@@ -1955,6 +1956,9 @@ pub(super) mod tests {
             version: None,
             project_only: false,
             limit: 5,
+            strict: false,
+            include_retired: false,
+            human: false,
         };
         let get = ExperienceCommand::Get {
             problem_id: "problem".to_string(),

@@ -2008,6 +2008,15 @@ impl Store for PersistentStore {
         ))
     }
 
+    async fn search_dense_scores(
+        &self,
+        tenant_id: &TenantId,
+        query: &str,
+        k: usize,
+    ) -> Result<Option<Vec<(MemoryChunk, f32)>>> {
+        self.dense_scores_only(tenant_id, query, k).await
+    }
+
     fn retrieval_mode(&self) -> &'static str {
         // Mirrors search_with_scores_real's dispatch: hybrid (dense + sparse
         // fusion) when the hybrid searcher is present, dense-only when just the

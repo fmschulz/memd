@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::outcome::state_envelope;
 use super::{
     current_lesson_heads, event_time, required_event, sort_artifacts, validate_artifact_shape,
     validate_case, validation, ExperienceEvent,
@@ -89,7 +90,11 @@ async fn import_bundle_unlocked<S: Store + ?Sized>(
     let ordered = topological_order(&mut pending)?;
     let mut inserted_artifact_ids = Vec::with_capacity(ordered.len());
     for artifact in ordered {
-        let projections = build_task_projections_minimal(&artifact);
+        // Outcome and retirement events never get a retrieval row.
+        let projections = match required_event(&artifact).map(state_envelope)? {
+            Some(_) => Vec::new(),
+            None => build_task_projections_minimal(&artifact),
+        };
         store
             .add_task_artifact(artifact.clone(), projections)
             .await?;
@@ -399,5 +404,17 @@ fn causal_reference_ids(event: &ExperienceEvent) -> Vec<&str> {
             supersedes_id.as_str(),
             replacement.supporting_check_id.as_str(),
         ],
+        ExperienceEvent::Outcome {
+            problem_id,
+            lesson_id,
+            ..
+        } => {
+            let mut refs = vec![problem_id.as_str()];
+            refs.extend(lesson_id.as_deref());
+            refs
+        }
+        ExperienceEvent::OutcomeSync { problem_id, .. }
+        | ExperienceEvent::Retire { problem_id, .. }
+        | ExperienceEvent::Unretire { problem_id } => vec![problem_id.as_str()],
     }
 }

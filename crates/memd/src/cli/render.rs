@@ -20,6 +20,16 @@ pub(super) fn unwrap_content_payload(value: Value) -> Result<Value> {
     Ok(serde_json::from_str(text)?)
 }
 
+/// Render the result of a structured call. A payload that is a JSON string is
+/// text a command already rendered for a human reader, so it prints as it is;
+/// every other payload prints as JSON.
+pub(super) fn render_call_result(value: Value) -> Result<String> {
+    match unwrap_content_payload(value.clone()).unwrap_or(value) {
+        Value::String(text) => Ok(text),
+        payload => Ok(serde_json::to_string_pretty(&payload)? + "\n"),
+    }
+}
+
 pub(super) fn render_search_payload(payload: &Value, format: ExportFormat) -> Result<String> {
     match format {
         ExportFormat::Json => Ok(serde_json::to_string_pretty(payload)? + "\n"),

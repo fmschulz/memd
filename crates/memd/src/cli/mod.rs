@@ -24,6 +24,7 @@ mod eval_outcome_ranking;
 mod eval_retrieval;
 mod experience;
 mod experience_check;
+mod experience_human;
 mod maintenance;
 mod memory_md;
 mod ops_bridge;
@@ -75,8 +76,9 @@ use purge::{
 };
 use read_commands::collect_all_chunks;
 use render::{
-    render_agent_context, render_export, render_guardrail_block, render_search_payload,
-    unwrap_content_payload, upsert_guardrail_file, write_cli_log, write_rendered,
+    render_agent_context, render_call_result, render_export, render_guardrail_block,
+    render_search_payload, unwrap_content_payload, upsert_guardrail_file, write_cli_log,
+    write_rendered,
 };
 use report::{cli_report_rendered, ReportOptions};
 pub use scope::resolve_command_scope;
@@ -262,6 +264,7 @@ pub async fn run_cli<S: Store>(
                     project_limit,
                     global_limit,
                     lesson_limit,
+                    host: provenance::origin_host(),
                     candidate_k,
                     explain_output,
                     repo_dir: None,
@@ -519,11 +522,7 @@ pub async fn run_cli<S: Store>(
             let value = cli_call_tool(store, tenant_manager, &tool, arguments)
                 .await
                 .map_err(|e| MemdError::ProtocolError(e.to_string()))?;
-            let payload = unwrap_content_payload(value.clone()).unwrap_or(value);
-            write_rendered(
-                output.as_deref(),
-                &(serde_json::to_string_pretty(&payload)? + "\n"),
-            )?;
+            write_rendered(output.as_deref(), &render_call_result(value)?)?;
         }
 
         CliCommand::Batch {

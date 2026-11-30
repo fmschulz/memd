@@ -6,7 +6,9 @@ source, progress, exact commands, and complete logs in the repository. The case
 stores the causal summary and links to that evidence.
 
 This workflow requires memd 1.8.0 or later; `experience note` needs memd 1.9.0
-or later, and `experience note --compact` needs 1.10.1.
+or later, and `experience note --compact` needs 1.10.1. `outcome`, `retire`,
+`reflect`, `note --jsonl`, and the `find` flags `--strict`,
+`--include-retired`, and `--human` need a release after 1.10.1.
 
 Run the commands from a scoped repository, or pass the same explicit
 `--tenant-id` and `--project-id` to every command.
@@ -18,15 +20,73 @@ an environment, scheduler, or tool problem), look for a matching case before
 you try a fix:
 
 ```bash
-memd experience find "distinctive error words" --tool TOOL
+memd experience find "distinctive error words"
+memd experience find "distinctive error words" --human   # short text list
 ```
 
-The result lists current lessons, each with an `evidence` label, or abstains.
+No other flag is needed. The query matches a lesson by words it shares with
+the lesson's symptom terms or guidance, or by dense semantic similarity when
+embeddings are enabled (embedding problem, symptoms, applicability, and fix).
+The result lists current lessons, best first, or abstains with `no_match` or
+`conflict`.
+
+Read these fields before you use a lesson:
+
+- `evidence`: an `observed` lesson rests on an agent's report; an `executed`
+  lesson rests on a check memd ran.
+- `unverified_conditions`: conditions the lesson states (`machine`, `tool`,
+  `version`) that your call did not confirm. The lesson is shown anyway.
+  Compare them with your situation, or pass `--tool`, `--version`, or
+  `--machine` to confirm them. A lesson that states another value than the one
+  you pass is left out.
+- `lexical_score`: 2 for each query word in the symptom terms plus 1 for each
+  in the guidance. `semantic_score` is the raw dense cosine similarity (when
+  embeddings are active; zero-overlap paraphrases qualify at `>= 0.45`) or the
+  fallback store score.
+- `outcomes`: how often the case helped or failed when it was reused.
+
 Treat a match as a lead to check against your situation, not as an
-instruction. An `observed` lesson rests on an agent's report; an `executed`
-lesson rests on a check memd ran. If a required condition is unknown, the
-result names it: repeat the call with that `--tool`, `--version`, or
-`--machine`. Add `--project-only` to leave out lessons that other projects share.
+instruction. Lessons recorded for the machine you are on rank first; lessons
+from other machines are not hidden. Add `--strict` to get only lessons whose
+every condition you confirmed (an open condition then abstains with
+`unknown_required_condition`), `--project-only` to leave out lessons that
+other projects share, and `--include-retired` to see retired cases.
+
+## Say how a reused lesson went
+
+After you applied a lesson, record the result on its case. Use the
+`problem_id` of the lesson (`artifact.experience.problem_id` in the JSON, the
+`case:` line in the text list):
+
+```bash
+memd experience outcome PROBLEM_ID --helped
+memd experience outcome PROBLEM_ID --failed --note "still fails on the login node"
+memd experience outcome PROBLEM_ID --not-applicable
+```
+
+Report each reuse once. The counts rank later results and feed `reflect`.
+When a case is wrong or obsolete, retire it instead of leaving it to mislead:
+
+```bash
+memd experience retire PROBLEM_ID --reason "fixed upstream" --superseded-by NEW_ID_OR_PATH
+```
+
+A retired case leaves `find` and `memory.md`; its records stay readable with
+`experience get`. When the guidance only needs a change, record a correction
+(below) instead.
+
+## Review the stored cases
+
+```bash
+memd experience reflect --human
+```
+
+`reflect` only reads. `promote_candidates` are cases that helped at least
+`--min-helped` times (default 5) or that repeat on the same tool or machine:
+move their guidance into the durable instructions of the project, then retire
+the case with `--superseded-by` set to that file. `failing_cases` have failed
+reuses: correct or retire them. The counts show how many cases were never
+reused and how many rest on observed evidence only.
 
 ## Record a solved problem
 
@@ -69,6 +129,21 @@ stores the ID in provenance, and repeating the call with the same ID returns
 the stored case. Without an ID, repeating the same problem, symptoms, fix,
 check, and `applies_when` also returns the stored case; anything else records
 a new one.
+
+To record many cases in one run, write one case per line and pass `--jsonl`:
+
+```bash
+memd experience note cases.jsonl --jsonl --compact
+```
+
+A line is a case file, or an envelope `{"case": {...}, "shared_id": "ID",
+"project": "PROJECT", "outcomes": {"helped": 7, "failed": 0,
+"not_applicable": 0}, "retired": {"reason": "..."}}` in which only `case` is
+required. A `shared_id` that is already stored adds no second case; only new
+counts or a new retirement state are written (`"retired": false` makes the
+case active again). The output counts `created`, `updated`, `replayed`, and
+`failed` lines and lists every failed line. Check `failed`: the exit status
+is 0 even when lines failed.
 
 Add `--compact` to keep the full case but make only the lesson searchable: the
 problem, attempts, and check stay readable through `experience get`, and the
@@ -191,19 +266,21 @@ explicit `path`, `uri`, `repo`, and `commit` fields while replacing
 
 ### Recall before applying
 
-Name the target machine, tool, and version. Do not substitute the calling host
-when the work targets another machine:
+Name the target machine, tool, and version, and add `--strict` when every
+condition must be confirmed. Do not substitute the calling host when the work
+targets another machine:
 
 ```bash
 memd experience --tenant-id "$TENANT_ID" --project-id "$PROJECT_ID" find \
   "generated checksum mismatch" \
   --machine "$TARGET_MACHINE" \
   --tool repairer \
-  --version 1.0
+  --version 1.0 \
+  --strict
 ```
 
-The result may match, abstain when a required condition is unknown, report no
-match, or identify a conflict. Before applying a matched lesson, retrieve the
+The result may match, abstain when a stated condition was not passed, report
+no match, or identify a conflict. Before applying a matched lesson, retrieve the
 complete case and inspect its current attempt, check receipt, source coverage,
 corrections, and conflicts:
 
