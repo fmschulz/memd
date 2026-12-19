@@ -1,6 +1,6 @@
 # memd
 
-[![Version](https://img.shields.io/badge/version-1.10.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.0-blue)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust&logoColor=white)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-fmschulz.github.io%2Fmemd-blue)](https://fmschulz.github.io/memd/)
@@ -55,7 +55,7 @@ alongside other project results. To favor digests and canonical summaries,
 pass `--mode` with `brief_project`, `resume_task`, `find_failures`,
 `find_decisions`, `find_evidence` or `find_highlights`.
 Use `--compact` and `--token-budget` to keep agent context small.
-Use memd 1.8.0 or later for experience commands.
+Use memd 2.0 or later for indexed lesson recall.
 `memd experience find "error words"` needs no other flag: it names the
 conditions it could not confirm instead of withholding the lesson.
 Follow [Record a checked repair](https://fmschulz.github.io/memd/experience-how-to/)

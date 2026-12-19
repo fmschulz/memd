@@ -114,7 +114,18 @@ The script:
   private contact details, third-party account configuration, or sensitive log
   values in `memd`
 
-It does not register external client tools and does not install wrapper guards.
+The installer configures the Claude Code hook; verify it in Claude Code with
+`/hooks` before relying on it. For Codex, see the
+[session hook example](examples/codex_session_start_hook.json).
+
+For other clients, run `memd session-start --project-dir "$PWD"` from the
+session directory. Use Antigravity's `SessionStart` hook, Pi's `session_start`
+extension event or an OpenCode server plugin on the first prompt of each
+session. When the host process runs elsewhere, pass the session directory
+as a separate argument. Keep prompts and transcripts out of the command.
+The client should read the generated `memory.md` when present. Test with a
+stored project fact. An empty project gets no digest, and a `.memd-skip`
+marker opts the project out.
 
 After upgrading memd, re-run this script (or `make install-enforcement`) so the
 installed contract matches the new binary.

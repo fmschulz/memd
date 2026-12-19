@@ -21,8 +21,8 @@ The skill covers:
 - how to require a CLI memory check before agents say work is impossible or
   blocked
 
-Install memd 1.8.0 or later for `memd experience` and detailed consolidation
-review. See [INSTALL.md](INSTALL.md).
+Use memd 2.0 or later for indexed lesson recall, host lessons in `memory.md`,
+and experience review. See [INSTALL.md](INSTALL.md).
 
 Start with:
 

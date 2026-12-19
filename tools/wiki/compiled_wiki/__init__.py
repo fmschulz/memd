@@ -1,6 +1,6 @@
 """memd-wiki: deterministic compiled markdown surface over memd."""
 
-__version__ = "1.10.1"
+__version__ = "2.0.0"
 
 __all__ = ["__version__", "build_wiki"]
 

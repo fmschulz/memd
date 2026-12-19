@@ -44,8 +44,8 @@ Run `memd init` only when you want the full guardrail suite for a repo.
 
 ## Verify the install
 
-Install memd 1.8.0 or later for `memd experience` and detailed consolidation
-review. See [Experience cases](experience.md).
+Use memd 2.0 or later for indexed lesson recall, host lessons in `memory.md`,
+and experience review. See [Experience cases](experience.md).
 
 ```bash
 memd doctor

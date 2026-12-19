@@ -39,9 +39,8 @@ memd warm stop
 The worker is a local CLI acceleration layer over a Unix socket. It is not
 HTTP or an agent-visible integration surface.
 
-Install memd 1.8.0 or later using [INSTALL.md](INSTALL.md) for
-`memd experience` and detailed consolidation review. Prebuilt Linux binaries
-use static musl.
+Use memd 2.0 or later for indexed lesson recall and host lessons in the
+session digest. See [installation and startup hooks](INSTALL.md).
 
 Installer:
 
@@ -86,8 +85,9 @@ attempted repair, and check result need a causal record across sessions.
 
 When you do use it:
 
-1. At session start, read project-root `memory.md` if present. It is generated,
-   so reading it needs no CLI call. Its `Host Gotchas` block lists shared
+1. At session start, read the generated `memory.md` if present. Check the
+   session directory and the project root. Verify the scope before use.
+   Its `Host Gotchas` block lists shared
    lessons that any project recorded for the machine you are on.
 2. Search on an observable event: a command failed for an environment, account,
    scheduler, mount, or permission reason; you need another machine's or repo's

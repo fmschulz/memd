@@ -6,6 +6,39 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-19
+
+### Added
+
+- `memd experience find` combines text and embedding matches. Record whether
+  a lesson helped, retire stale cases and review recurring problems with
+  `memd experience reflect`. The session digest includes lessons for this host.
+
+### Changed
+
+- The warm worker indexes current lessons by scope and refreshes affected
+  entries after writes. Fresh lookups load case history in batches.
+- Default search ranks task summaries alongside other results. Use
+  `--mode resume_task` or another task mode to favor summaries.
+- Streamlined the `memd` unit and integration test suites (43 integration
+  binaries consolidated into 10) while preserving behavioral and regression
+  coverage.
+- Locked builds use `pin-project-lite` 0.2.19. The maintainer withdrew 0.2.16.
+
+### Fixed
+
+- `memory.md` now expires unused non-durable facts older than 90 days from
+  startup digests (`stale_unused`), removes permanent library bonuses on stale
+  unused facts, applies progressive 30/60/90-day staleness penalties, requires
+  explicit share tags (`global`, `always`, `machine`, `global:*`, `machine:*`
+  at priority 8+) before promoting project-owned facts into the Machine-Wide
+  Fact Library, and filters and decays `Host Gotchas` by observed age (30/60/90
+  days) before window truncation.
+- `memd-evals` deduplicates multi-chunk parent documents in BEIR `nDCG@k` so
+  each document earns gain at most once at its earliest rank, stamps
+  `ndcg_scoring_mode = "single_credit_per_doc"` on reports, rejects mixed-scorer
+  or out-of-range regression comparisons, and regenerates `beir_v1.json`.
+
 ### Removed
 
 - Rust API items that nothing called: `Config::expand_paths`, `hit_stats::aggregate_hits` (use `aggregate_hits_in`), `HnswIndex::needs_rebuild`, `HnswIndex::rebuild_clean_in_place`, `OperationError::reason_label`, `SegmentWriter::payload_size`, `ChunkId::as_uuid`, `Source::from_tool`, `embeddings::download::get_candle_bert_paths` (use `get_candle_model_paths`).
