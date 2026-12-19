@@ -26,7 +26,7 @@ pub use bundle::{export_bundle, import_bundle, ExperienceBundleV1, ImportReport}
 pub use note::{record_case, CaseCheck, CaseFile, CheckMethod, NoteOutcome, MAX_CASE_BYTES};
 pub use outcome::{record_outcome, retire_case, OutcomeRecorded, RetireOutcome};
 pub use recall::{
-    retrieve_lessons, ApplicableLesson, LessonQuery, LessonRecall, RecallAbstention,
+    retrieve_lessons, ApplicableLesson, LessonIndex, LessonQuery, LessonRecall, RecallAbstention,
     SEMANTIC_MIN_SCORE,
 };
 pub use recent::{
@@ -640,20 +640,33 @@ pub async fn resolve_case<S: Store + ?Sized>(
     tenant_id: &TenantId,
     problem_id: &str,
 ) -> Result<ExperienceCase> {
-    let problem = get_experience(store, tenant_id, problem_id)
-        .await?
+    let problem = check_problem(
+        problem_id,
+        store.get_task_artifact(tenant_id, problem_id).await?,
+    )?;
+    let events = store
+        .list_task_artifacts(tenant_id, &problem.task_id)
+        .await?;
+    case_from_events(problem, events)
+}
+
+pub(crate) fn check_problem(
+    problem_id: &str,
+    problem: Option<TaskArtifact>,
+) -> Result<TaskArtifact> {
+    let problem = problem
+        .filter(|artifact| artifact.experience.is_some())
         .ok_or_else(|| validation(format!("problem '{problem_id}' does not exist")))?;
     if !matches!(required_event(&problem)?, ExperienceEvent::Problem { .. }) {
         return Err(validation(format!(
             "artifact '{problem_id}' is not an experience problem"
         )));
     }
-
-    let events = store
-        .list_task_artifacts(tenant_id, &problem.task_id)
-        .await?;
-    case_from_events(problem, events)
+    Ok(problem)
 }
+
+#[cfg(all(test, unix))]
+thread_local! { static CASE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// Build the current view of a case from its problem and the artifacts of its
 /// task. Artifacts without an experience event are ignored.
@@ -661,6 +674,8 @@ pub(crate) fn case_from_events(
     problem: TaskArtifact,
     events: Vec<TaskArtifact>,
 ) -> Result<ExperienceCase> {
+    #[cfg(all(test, unix))]
+    CASE_BUILDS.with(|n| n.set(n.get() + 1));
     let mut events = events
         .into_iter()
         .filter(|artifact| artifact.experience.is_some())

@@ -63,6 +63,15 @@ for a runnable failure, repair, recall, and transfer example. The
 [experience model](https://fmschulz.github.io/memd/experience-memory/) explains
 source coverage, abstention, and the limits of caller-reported provenance.
 
+The warm worker keeps an in-memory index of current lessons. Each search
+checks scope, conditions and conflicts and ranks the matches for that query.
+The next search sees new outcomes, corrections and retirements. A fresh
+process reads the same event history without writing a lesson index to disk.
+Workers default to one Rayon thread per embedding pass. They can still run
+several passes at once. An explicit `RAYON_NUM_THREADS` takes precedence.
+The `experience find` client starts two Tokio worker threads unless you
+set `TOKIO_WORKER_THREADS`.
+
 High-priority durable writes (`priority:8+` or `importance:8+`) must include
 a concrete `Agent action:` line. The gate accepts a sentence of at least 24
 characters containing an imperative verb (verify, run, use, check, avoid,

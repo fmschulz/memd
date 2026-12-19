@@ -61,6 +61,7 @@ fn sql_decode_error(
 /// WAL-mode locking.
 pub struct SqliteMetadataStore {
     pool: SqliteConnectionPool,
+    pub(crate) lessons: crate::experience::LessonIndex,
 }
 
 impl SqliteMetadataStore {
@@ -69,7 +70,10 @@ impl SqliteMetadataStore {
     /// to `MEMD_SQLITE_POOL_MAX` (default 16).
     pub fn open(path: &Path) -> Result<Self> {
         let pool = SqliteConnectionPool::open(path)?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            lessons: Default::default(),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -80,6 +84,7 @@ impl SqliteMetadataStore {
     pub fn open_read_only(path: &Path) -> Result<Self> {
         Ok(Self {
             pool: SqliteConnectionPool::open_read_only(path)?,
+            lessons: Default::default(),
         })
     }
 
@@ -96,7 +101,10 @@ impl SqliteMetadataStore {
             &uri,
             crate::store::metadata::pool::DEFAULT_POOL_MAX_SIZE,
         )?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            lessons: Default::default(),
+        };
         store.init_schema()?;
         Ok(store)
     }

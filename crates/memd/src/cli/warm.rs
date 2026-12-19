@@ -1364,6 +1364,11 @@ async fn warm_start(config: &WarmProcessConfig) -> Result<Value> {
         .open(&log_path)?;
     let stderr = stdout.try_clone()?;
     let mut command = Command::new(std::env::current_exe()?);
+    // Candle sizes matrix jobs from the environment or the host CPU count,
+    // even inside our single-thread inference pool. Parallelize across passes.
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        command.env("RAYON_NUM_THREADS", "1");
+    }
     if let Some(config_path) = &config.config_path {
         command.arg("--config").arg(config_path);
     }

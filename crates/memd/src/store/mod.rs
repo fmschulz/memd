@@ -301,6 +301,24 @@ pub trait Store: Send + Sync {
     /// Returns one primary chunk id for each logical input chunk.
     async fn add_batch(&self, chunks: Vec<MemoryChunk>) -> Result<Vec<ChunkId>>;
 
+    /// Optional index invalidated by the store on artifact and projection writes.
+    fn lesson_index(&self) -> Option<&crate::experience::LessonIndex> {
+        None
+    }
+
+    /// Resolve one case per problem ID in input order.
+    async fn resolve_experience_cases(
+        &self,
+        tenant: &TenantId,
+        ids: &[&str],
+    ) -> Result<Vec<crate::experience::ExperienceCase>> {
+        let mut cases = Vec::with_capacity(ids.len());
+        for id in ids {
+            cases.push(crate::experience::resolve_case(self, tenant, id).await?);
+        }
+        Ok(cases)
+    }
+
     /// Store a canonical task artifact and its retrieval projections.
     async fn add_task_artifact(
         &self,

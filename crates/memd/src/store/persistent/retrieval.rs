@@ -227,12 +227,11 @@ impl PersistentStore {
             return Ok(None);
         };
         let fetch_k = k.saturating_mul(2).min(k.saturating_add(256));
-        let (dense_results, _, _) =
-            match searcher.search_with_timing(tenant_id, query, fetch_k).await {
-                Ok(answer) => answer,
-                Err(MemdError::ModelUnavailable(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
+        let dense_results = match searcher.search_for_recall(tenant_id, query, fetch_k).await {
+            Ok(answer) => answer,
+            Err(MemdError::ModelUnavailable(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let mut results = Vec::with_capacity(dense_results.len().min(k));
         for result in dense_results {
             if results.len() >= k {

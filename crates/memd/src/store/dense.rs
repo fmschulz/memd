@@ -263,6 +263,52 @@ impl DenseSearcher {
         Ok(results)
     }
 
+    /// A fresh reader can load the graph alongside both model inference and
+    /// lesson resolution. A writer might repair files and must wait for a
+    /// working model first.
+    pub(super) async fn search_for_recall(
+        self: &Arc<Self>,
+        tenant_id: &TenantId,
+        query: &str,
+        k: usize,
+    ) -> Result<Vec<DenseSearchResult>> {
+        if !self.read_only
+            || !self.config.persist
+            || self.base_path.is_none()
+            || self.unavailable.get().is_some()
+            || self.indices.read().contains_key(tenant_id.as_str())
+        {
+            return self.search(tenant_id, query, k).await;
+        }
+        let reader = Arc::clone(self);
+        let tenant = tenant_id.clone();
+        let load = tokio::task::spawn_blocking(move || reader.get_or_create_index(&tenant));
+        let (embedding, loaded) = tokio::join!(self.embedder.embed_query(query), load);
+        // Model unavailability still triggers the usual keyword fallback,
+        // even if the index on disk is incompatible too.
+        let embedding = self.note_model_failure(embedding)?;
+        let index = loaded
+            .map_err(|e| MemdError::EmbeddingError(format!("index load task failed: {e}")))??;
+        Self::search_index(&index, &embedding, k)
+    }
+
+    fn search_index(
+        index: &HnswIndex,
+        embedding: &[f32],
+        k: usize,
+    ) -> Result<Vec<DenseSearchResult>> {
+        let results = index.search(embedding, k)?;
+        let dense_results: Vec<DenseSearchResult> = results
+            .into_iter()
+            .map(|r| DenseSearchResult {
+                chunk_id: r.chunk_id,
+                score: r.score,
+            })
+            .collect();
+
+        Ok(dense_results)
+    }
+
     /// Search for similar chunks with timing information
     ///
     /// Returns (results, embed_time, search_time)
@@ -283,16 +329,8 @@ impl DenseSearcher {
 
         let search_start = Instant::now();
         let index = self.get_or_create_index(tenant_id)?;
-        let results = index.search(&query_embedding, k)?;
+        let dense_results = Self::search_index(&index, &query_embedding, k)?;
         let search_time = search_start.elapsed();
-
-        let dense_results: Vec<DenseSearchResult> = results
-            .into_iter()
-            .map(|r| DenseSearchResult {
-                chunk_id: r.chunk_id,
-                score: r.score,
-            })
-            .collect();
 
         tracing::debug!(
             tenant_id = %tenant_id,
@@ -518,6 +556,14 @@ impl Drop for DenseSearcher {
             if let Err(e) = self.save_all() {
                 tracing::warn!(error = %e, "failed to save indices on drop");
             }
+            // hnsw_rs clears every graph layer in parallel. On many-core
+            // hosts scheduling that work costs more than clearing the edges.
+            let indices = self.indices.get_mut();
+            if self.base_path.is_some() && !indices.is_empty() {
+                if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(1).build() {
+                    pool.install(|| indices.clear());
+                }
+            }
         }
     }
 }
@@ -544,6 +590,58 @@ mod tests {
         base.join("tenants")
             .join(tenant.to_string())
             .join("warm_index")
+    }
+
+    #[tokio::test]
+    async fn cold_read_only_search_preserves_model_error_over_index_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = TenantId::new("cold_errors").unwrap();
+        searcher(dir.path())
+            .index_batch(&tenant, &rows(&["alpha"]))
+            .await
+            .unwrap();
+        let mut reader = searcher(dir.path()).with_read_only(true);
+        reader.config.hnsw.dimension += 1;
+        assert!(matches!(
+            reader.search(&tenant, "alpha", 1).await,
+            Err(MemdError::DenseIndexModelMismatch { .. })
+        ));
+        reader.embedder = Arc::new(CandleEmbedder::unloadable_for_tests(
+            "missing model",
+            Arc::default(),
+        ));
+        assert!(matches!(
+            Arc::new(reader)
+                .search_for_recall(&tenant, "alpha", 1)
+                .await,
+            Err(MemdError::ModelUnavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_cold_readers_start_loading_the_graph_before_model_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = TenantId::new("cold_search").unwrap();
+        let batch = rows(&["alpha"]);
+        searcher(dir.path())
+            .index_batch(&tenant, &batch)
+            .await
+            .unwrap();
+
+        for read_only in [true, false] {
+            let mut reader = searcher(dir.path()).with_read_only(read_only);
+            reader.embedder = Arc::new(CandleEmbedder::unloadable_for_tests(
+                "missing model",
+                Arc::default(),
+            ));
+            let reader = Arc::new(reader);
+            let error = reader
+                .search_for_recall(&tenant, "alpha", 1)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, MemdError::ModelUnavailable(_)));
+            assert_eq!(reader.contains_chunk(&tenant, &batch[0].0), read_only);
+        }
     }
 
     /// The saved files tell whether a save ran: a file removed after a save

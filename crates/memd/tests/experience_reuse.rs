@@ -10,7 +10,8 @@ use memd::experience::{
     NoteOutcome, OutcomeCounts, RecallAbstention, ReflectQuery, SEMANTIC_MIN_SCORE,
 };
 use memd::store::persistent::{PersistentStore, PersistentStoreConfig};
-use memd::store::{MemoryStore, Store};
+use memd::store::{ExternalMutationOutcome, MemoryStore, Store};
+use memd::task_memory::TaskSearchFilters;
 use memd::types::{ProjectId, TenantId};
 use serde_json::{json, Value};
 
@@ -356,6 +357,108 @@ async fn outcome<S: Store>(store: &S, project: &str, problem_id: &str, kind: &st
         .await
         .unwrap();
     serde_json::to_value(recorded).unwrap()
+}
+
+#[tokio::test]
+async fn recall_tracks_new_outcomes_and_retirement_across_open_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = persistent_store(dir.path());
+    let stored = quota_case(&writer, "project_a", START_MS, json!({})).await;
+    let reader = PersistentStore::open(PersistentStoreConfig {
+        data_dir: dir.path().to_path_buf(),
+        read_only: true,
+        enable_dense_search: false,
+        enable_hybrid_search: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let q = query("project_a", "quota partition");
+    for store in [&writer, &reader] {
+        let found = lessons(store, q.clone()).await;
+        assert_eq!(found[0]["lexical_score"], 3);
+        assert!(found[0].get("outcomes").is_none());
+    }
+    outcome(&writer, "project_a", &stored.problem_id, "helped").await;
+    for store in [&writer, &reader] {
+        assert_eq!(lessons(store, q.clone()).await[0]["outcomes"]["helped"], 1);
+    }
+    retire_case(
+        &writer,
+        context("project_a", START_MS),
+        &stored.problem_id,
+        "quota removed".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    for store in [&writer, &reader] {
+        assert_eq!(
+            abstention(store, q.clone()).await,
+            RecallAbstention::NoMatch
+        );
+        let mut audit = q.clone();
+        audit.include_retired = true;
+        assert_eq!(
+            lessons(store, audit).await[0]["retired"]["reason"],
+            "quota removed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recall_refreshes_after_the_worker_detects_an_external_link_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = persistent_store(dir.path());
+    let case = quota_case(&store, "project_a", START_MS, json!({})).await;
+    let q = query("project_a", "quota");
+    assert_eq!(lessons(&store, q.clone()).await.len(), 1);
+    store.rebaseline_external_mutation_probe();
+
+    // Change the role of an existing link without changing any row counts.
+    let peer = rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap();
+    let changed = peer
+        .execute(
+            "UPDATE artifact_links SET link_kind = 'retrieval_projection_part'
+             WHERE artifact_id = ?1 AND link_kind = 'retrieval_projection'",
+            [case.lesson_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(matches!(
+        store.probe_external_mutation().await,
+        ExternalMutationOutcome::External { .. }
+    ));
+    assert_eq!(abstention(&store, q).await, RecallAbstention::NoMatch);
+}
+
+#[tokio::test]
+async fn recall_drops_a_lesson_when_its_last_projection_link_is_purged() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = persistent_store(dir.path());
+    quota_case(&store, "project_a", START_MS, json!({})).await;
+    let ids = store
+        .search_task_projection_chunk_ids(
+            &tenant(),
+            &TaskSearchFilters {
+                artifact_role: Some("experience_lesson".into()),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 1);
+    let q = query("project_a", "quota");
+    assert_eq!(lessons(&store, q.clone()).await.len(), 1);
+    assert!(store.delete(&tenant(), &ids[0]).await.unwrap());
+    assert_eq!(
+        store
+            .metadata()
+            .hard_delete_chunks(&tenant(), &ids)
+            .unwrap(),
+        1
+    );
+    assert_eq!(abstention(&store, q).await, RecallAbstention::NoMatch);
 }
 
 #[tokio::test]

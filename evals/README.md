@@ -42,10 +42,10 @@ uv run --offline --no-project python evals/bench/tools/experience_recall.py \
   --baseline /path/to/old/memd --candidate target/release/memd
 ```
 
-The comparison runs BM25 in fresh processes. It compares complete ordered
-replies from both executables on a temporary store built by the baseline.
-It also checks the expected results on a second store built by the
-candidate. This covers scope, scores, corrections, conflicts and retirement.
+The comparison runs BM25 on two temporary stores, one built by each
+executable. It checks complete ordered replies in fresh processes and
+verifies that one warm worker sees each change on the next lookup.
+The checks cover scope, scores, outcomes, corrections, conflicts and retirement.
 Measure latency separately with the target machine's embedding model,
 both in fresh processes and with a warm worker.
 

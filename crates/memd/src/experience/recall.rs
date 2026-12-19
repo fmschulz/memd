@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::note::shared_id_of;
 use super::recent::machine_matches_host;
 use super::{
-    lesson_from_event, problem_id, required_event, resolve_case, validation, ConditionalLesson,
-    LessonEvidence, LessonVisibility, OutcomeCounts, Retirement, ROLE_CORRECTION, ROLE_LESSON,
+    lesson_from_event, problem_id, required_event, validation, ConditionalLesson, LessonEvidence,
+    LessonVisibility, OutcomeCounts, Retirement, ROLE_CORRECTION, ROLE_LESSON,
 };
 use crate::error::Result;
 use crate::store::{is_unsupported_store_capability, Store};
@@ -106,11 +107,173 @@ pub enum LessonRecall {
     Abstain { reason: RecallAbstention },
 }
 
-/// A current lesson with the state of its case.
-struct Current {
-    artifact: TaskArtifact,
+/// One scoped list of problem IDs, in conflict resolution order.
+type Scope = (TenantId, ProjectId, bool);
+type Problem = (TenantId, String);
+
+/// Derived state owned by the metadata store. A generation guards publication
+/// across concurrent commits. Neither SQLite reads nor awaits hold the lock.
+#[derive(Default)]
+pub struct LessonIndex(parking_lot::Mutex<IndexState>);
+
+#[derive(Default)]
+struct IndexState {
+    generation: u64,
+    scopes: HashMap<Scope, Arc<[Problem]>>,
+    cases: HashMap<Problem, Arc<CurrentCase>>,
+}
+
+impl LessonIndex {
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.0.lock();
+        state.generation += 1;
+        state.scopes.clear();
+        state.cases.clear();
+    }
+
+    pub(crate) fn links_removed(&self) {
+        let mut state = self.0.lock();
+        state.generation += 1;
+        state.scopes.clear();
+    }
+
+    pub(crate) fn committed(&self, artifact: &TaskArtifact, links_changed: bool) {
+        let mut state = self.0.lock();
+        state.generation += 1;
+        if links_changed {
+            state
+                .scopes
+                .retain(|(tenant, _, _), _| tenant != &artifact.tenant_id);
+        }
+        state
+            .cases
+            .retain(|_, case| case.task_id != artifact.task_id);
+    }
+}
+
+struct CurrentCase {
+    task_id: String,
+    heads: Vec<Current>,
+    conflicts: Vec<Vec<String>>,
     outcomes: OutcomeCounts,
     retired: Option<Retirement>,
+}
+
+struct Current {
+    artifact: TaskArtifact,
+    symptoms: HashSet<String>,
+    guidance: HashSet<String>,
+}
+
+impl CurrentCase {
+    fn build(case: super::ExperienceCase) -> Result<Self> {
+        let mut heads = Vec::new();
+        for artifact in case.events {
+            if !case
+                .current_lessons
+                .iter()
+                .any(|head| head.artifact_id == artifact.artifact_id)
+                && !case
+                    .lesson_conflicts
+                    .iter()
+                    .any(|group| group.contains(&artifact.artifact_id))
+            {
+                continue;
+            }
+            let lesson = lesson_from_event(required_event(&artifact)?)
+                .expect("current lesson head must contain lesson data");
+            heads.push(Current {
+                symptoms: lesson
+                    .symptom_terms
+                    .iter()
+                    .flat_map(|term| lexical_tokens(term))
+                    .collect(),
+                guidance: lexical_tokens(&lesson.guidance),
+                artifact,
+            });
+        }
+        Ok(Self {
+            task_id: case.problem.task_id,
+            heads,
+            conflicts: case.lesson_conflicts,
+            outcomes: case.outcomes,
+            retired: case.retired,
+        })
+    }
+}
+
+async fn current_cases<S: Store + ?Sized>(
+    store: &S,
+    query: &LessonQuery,
+) -> Result<Vec<Arc<CurrentCase>>> {
+    // These bounds limit retained state only. Larger queries still resolve
+    // every problem and keep every conflict until ranking is complete.
+    const MAX_SCOPES: usize = 16;
+    const MAX_CASES: usize = 8192;
+    let index = store.lesson_index();
+    let scope = (
+        query.tenant_id.clone(),
+        query.project_id.clone(),
+        query.include_shared,
+    );
+    let (generation, cached) = index
+        .map(|index| {
+            let state = index.0.lock();
+            (state.generation, state.scopes.get(&scope).cloned())
+        })
+        .unwrap_or_default();
+    let scope_miss = cached.is_none();
+    let ids = match cached {
+        Some(ids) => ids,
+        None => candidate_problems(store, query).await?,
+    };
+    let mut cases = Vec::with_capacity(ids.len());
+    let mut missing = Vec::new();
+    {
+        let state = index.map(|index| index.0.lock());
+        for id in ids.iter() {
+            let case = state
+                .as_ref()
+                .and_then(|state| state.cases.get(id))
+                .cloned();
+            if case.is_none() {
+                missing.push(cases.len());
+            }
+            cases.push(case);
+        }
+    }
+    for batch in missing.chunks(256) {
+        let problems: Vec<_> = batch.iter().map(|&i| ids[i].1.as_str()).collect();
+        let resolved = store
+            .resolve_experience_cases(&query.tenant_id, &problems)
+            .await?;
+        for (&position, case) in batch.iter().zip(resolved) {
+            cases[position] = Some(Arc::new(CurrentCase::build(case)?));
+        }
+    }
+    let cases: Vec<_> = cases
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| validation("store returned an incomplete case batch"))?;
+    if let Some(index) =
+        index.filter(|_| ids.len() <= MAX_CASES && (scope_miss || !missing.is_empty()))
+    {
+        let mut state = index.0.lock();
+        if state.generation == generation {
+            if state.scopes.len() >= MAX_SCOPES && !state.scopes.contains_key(&scope) {
+                state.scopes.clear();
+            }
+            if state.cases.len() + missing.len() > MAX_CASES {
+                state.cases.clear();
+                missing = (0..ids.len()).collect();
+            }
+            for i in missing {
+                state.cases.insert(ids[i].clone(), cases[i].clone());
+            }
+            state.scopes.insert(scope, ids);
+        }
+    }
+    Ok(cases)
 }
 
 /// A match and the sort keys that are not part of the output.
@@ -141,87 +304,58 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
         return Err(validation("limit must be greater than zero"));
     }
 
-    let candidates = candidate_lessons(store, &query).await?;
-    let mut problem_ids = BTreeSet::new();
-    for artifact in candidates.values() {
-        if let Some(id) = problem_id(required_event(artifact)?) {
-            problem_ids.insert(id.to_string());
-        }
-    }
-
+    // Poll dense search first so its blocking inference can run during cold case loading.
+    let (scores, cases) =
+        tokio::join!(biased; semantic_scores(store, &query), current_cases(store, &query));
+    let cases = cases?;
+    let (semantic, semantic_calibrated) = scores?;
     let query_tokens = lexical_tokens(&query.symptom);
-    let mut current = HashMap::new();
-    let mut branch_conflicts = Vec::new();
-    for problem_id in problem_ids {
-        let case = resolve_case(store, &query.tenant_id, &problem_id).await?;
-        let state = |artifact: TaskArtifact| Current {
-            artifact,
-            outcomes: case.outcomes,
-            retired: case.retired.clone(),
-        };
-        for artifact in &case.current_lessons {
-            current.insert(artifact.artifact_id.clone(), state(artifact.clone()));
-        }
-        for ids in &case.lesson_conflicts {
-            for id in ids {
-                if let Some(artifact) = case
-                    .events
-                    .iter()
-                    .find(|artifact| artifact.artifact_id == *id)
-                {
-                    current.insert(id.clone(), state(artifact.clone()));
-                }
-            }
-            branch_conflicts.push(ids.clone());
-        }
-    }
-
-    let (semantic, semantic_calibrated) = semantic_scores(store, &query).await?;
     let admits = |score: Option<f32>| {
         semantic_calibrated && score.is_some_and(|score| score >= SEMANTIC_MIN_SCORE)
     };
     let mut unknown_fields = BTreeSet::new();
     let mut matches = Vec::new();
-    for entry in current.values() {
-        let artifact = &entry.artifact;
-        let lesson = lesson_from_event(required_event(artifact)?)
-            .expect("current lesson head must contain lesson data");
-        if !scope_matches(artifact, lesson, &query) {
-            continue;
-        }
-        if entry.retired.is_some() && !query.include_retired {
-            continue;
-        }
-        let lexical_score = 2 * lexical_overlap(&query_tokens, &lesson.symptom_terms)
-            + lexical_overlap(&query_tokens, std::slice::from_ref(&lesson.guidance));
-        let semantic_score = semantic.get(&artifact.artifact_id).copied();
-        if lexical_score == 0 && !admits(semantic_score) {
-            continue;
-        }
-        let unverified_conditions = match conditions_match(lesson, &query) {
-            ConditionMatch::Eligible => Vec::new(),
-            ConditionMatch::Unknown(fields) if query.strict => {
-                unknown_fields.extend(fields);
+    for case in &cases {
+        for entry in &case.heads {
+            let artifact = &entry.artifact;
+            let lesson = lesson_from_event(required_event(artifact)?)
+                .expect("current lesson head must contain lesson data");
+            if !scope_matches(artifact, lesson, &query) {
                 continue;
             }
-            ConditionMatch::Unknown(fields) => fields,
-            ConditionMatch::Mismatch => continue,
-        };
-        matches.push(Ranked {
-            on_preferred_machine: on_machine(lesson, query.prefer_machine.as_deref()),
-            item: ApplicableLesson {
-                artifact: artifact.clone(),
-                lexical_score,
-                evidence: lesson.evidence,
-                semantic_score,
-                unverified_conditions,
-                shared_id: shared_id_of(artifact),
-                outcomes: Some(entry.outcomes).filter(|counts| !counts.is_zero()),
-                retired: entry.retired.clone(),
-            },
-        });
+            if case.retired.is_some() && !query.include_retired {
+                continue;
+            }
+            let lexical_score = 2 * query_tokens.intersection(&entry.symptoms).count()
+                + query_tokens.intersection(&entry.guidance).count();
+            let semantic_score = semantic.get(&artifact.artifact_id).copied();
+            if lexical_score == 0 && !admits(semantic_score) {
+                continue;
+            }
+            let unverified_conditions = match conditions_match(lesson, &query) {
+                ConditionMatch::Eligible => Vec::new(),
+                ConditionMatch::Unknown(fields) if query.strict => {
+                    unknown_fields.extend(fields);
+                    continue;
+                }
+                ConditionMatch::Unknown(fields) => fields,
+                ConditionMatch::Mismatch => continue,
+            };
+            matches.push(Ranked {
+                on_preferred_machine: on_machine(lesson, query.prefer_machine.as_deref()),
+                item: ApplicableLesson {
+                    artifact: artifact.clone(),
+                    lexical_score,
+                    evidence: lesson.evidence,
+                    semantic_score,
+                    unverified_conditions,
+                    shared_id: shared_id_of(artifact),
+                    outcomes: Some(case.outcomes).filter(|counts| !counts.is_zero()),
+                    retired: case.retired.clone(),
+                },
+            });
+        }
     }
-
     if matches.is_empty() {
         if !unknown_fields.is_empty() {
             return Ok(LessonRecall::Abstain {
@@ -239,10 +373,11 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
         .iter()
         .map(|ranked| ranked.item.artifact.artifact_id.as_str())
         .collect::<HashSet<_>>();
-    for mut ids in branch_conflicts {
+    for ids in cases.iter().flat_map(|case| &case.conflicts) {
         if !ids.iter().any(|id| matched_ids.contains(id.as_str())) {
             continue;
         }
+        let mut ids = ids.clone();
         ids.sort();
         ids.dedup();
         return Ok(LessonRecall::Abstain {
@@ -365,11 +500,11 @@ async fn semantic_scores<S: Store + ?Sized>(
     Ok((scores, calibrated))
 }
 
-async fn candidate_lessons<S: Store + ?Sized>(
+async fn candidate_problems<S: Store + ?Sized>(
     store: &S,
     query: &LessonQuery,
-) -> Result<HashMap<String, TaskArtifact>> {
-    let mut artifacts = HashMap::new();
+) -> Result<Arc<[Problem]>> {
+    let mut problems = BTreeSet::new();
     for role in [ROLE_LESSON, ROLE_CORRECTION] {
         let filters = TaskSearchFilters {
             artifact_role: Some(role.to_string()),
@@ -388,14 +523,20 @@ async fn candidate_lessons<S: Store + ?Sized>(
             .await?
             .into_values()
         {
-            let shared = lesson_from_event(required_event(&artifact)?)
+            let event = required_event(&artifact)?;
+            let shared = lesson_from_event(event)
                 .is_some_and(|lesson| lesson.visibility == LessonVisibility::Shared);
             if artifact.project_id == query.project_id || (query.include_shared && shared) {
-                artifacts.insert(artifact.artifact_id.clone(), artifact);
+                if let Some(id) = problem_id(event) {
+                    problems.insert(id.to_string());
+                }
             }
         }
     }
-    Ok(artifacts)
+    Ok(problems
+        .into_iter()
+        .map(|id| (query.tenant_id.clone(), id))
+        .collect())
 }
 
 fn scope_matches(artifact: &TaskArtifact, lesson: &ConditionalLesson, query: &LessonQuery) -> bool {
@@ -451,14 +592,6 @@ fn conditions_match(lesson: &ConditionalLesson, query: &LessonQuery) -> Conditio
     }
 }
 
-fn lexical_overlap(query: &HashSet<String>, terms: &[String]) -> usize {
-    let lesson_tokens = terms
-        .iter()
-        .flat_map(|term| lexical_tokens(term))
-        .collect::<HashSet<_>>();
-    query.intersection(&lesson_tokens).count()
-}
-
 pub(super) fn lexical_tokens(text: &str) -> HashSet<String> {
     text.split(|character: char| !character.is_alphanumeric())
         .filter(|token| token.len() > 1)
@@ -503,3 +636,75 @@ const fn default_limit() -> usize {
 // exhaustive for every realistic local store. The API never silently caps to
 // a small candidate window.
 pub(super) const EXHAUSTIVE_LIMIT: usize = usize::MAX / 2;
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn warm_queries_rebuild_only_changed_cases() {
+    use crate::experience::{
+        record_case, record_outcome, CaseFile, ExperienceContext, ExperienceOutcomeKind,
+        CASE_BUILDS,
+    };
+    use crate::store::persistent::{PersistentStore, PersistentStoreConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = PersistentStore::open(PersistentStoreConfig {
+        data_dir: dir.path().into(),
+        enable_dense_search: false,
+        enable_hybrid_search: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let context: ExperienceContext =
+        serde_json::from_str(r#"{"tenant_id":"tenant","project_id":"proj"}"#).unwrap();
+    let case = |symptom: &str| -> CaseFile {
+        serde_json::from_value(serde_json::json!({
+            "problem": format!("submission failed with {symptom}"),
+            "symptoms": [symptom],
+            "fix": "retry submission",
+            "check": {"method": "observed", "result": "job ran"}
+        }))
+        .unwrap()
+    };
+    record_case(&store, context.clone(), case("quota"), None, true)
+        .await
+        .unwrap();
+    let mut query: LessonQuery =
+        serde_json::from_str(r#"{"tenant_id":"tenant","project_id":"proj","symptom":"timeout"}"#)
+            .unwrap();
+    assert_eq!(
+        retrieve_lessons(&store, query.clone()).await.unwrap(),
+        LessonRecall::Abstain {
+            reason: RecallAbstention::NoMatch
+        }
+    );
+    let problem = record_case(&store, context.clone(), case("timeout"), None, true)
+        .await
+        .unwrap()
+        .problem_id;
+    CASE_BUILDS.set(0);
+    assert!(matches!(
+        retrieve_lessons(&store, query.clone()).await.unwrap(),
+        LessonRecall::Matches { .. }
+    ));
+    assert_eq!(CASE_BUILDS.get(), 1);
+    CASE_BUILDS.set(0);
+    query.symptom = "quota".into();
+    retrieve_lessons(&store, query.clone()).await.unwrap();
+    assert_eq!(CASE_BUILDS.get(), 0);
+    record_outcome(
+        &store,
+        context,
+        &problem,
+        ExperienceOutcomeKind::Helped,
+        None,
+    )
+    .await
+    .unwrap();
+    CASE_BUILDS.set(0);
+    query.symptom = "timeout".into();
+    let LessonRecall::Matches { lessons } = retrieve_lessons(&store, query).await.unwrap() else {
+        panic!("expected matching lesson")
+    };
+    assert_eq!(lessons[0].outcomes.unwrap().helped, 1);
+    assert_eq!(CASE_BUILDS.get(), 1);
+}

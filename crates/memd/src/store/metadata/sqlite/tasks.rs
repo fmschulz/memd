@@ -39,6 +39,7 @@ impl SqliteMetadataStore {
                 |row| row.get::<usize, String>(0),
             )
             .optional()?;
+        let replacing = existing_json.is_some();
         reject_artifact_overwrite(existing_json, artifact)?;
 
         if artifact.artifact_kind != ArtifactKind::Digest {
@@ -414,6 +415,12 @@ impl SqliteMetadataStore {
         }
 
         tx.commit()?;
+        self.lessons.committed(
+            artifact,
+            !projection_chunk_ids.is_empty()
+                || artifact.artifact_kind == ArtifactKind::Digest
+                || replacing,
+        );
         Ok(())
     }
 
@@ -440,6 +447,47 @@ impl SqliteMetadataStore {
             )?;
         }
         Ok(())
+    }
+
+    /// Read each task once, including the problem itself. Group by input
+    /// position so validation reports the same first failure as resolve_case.
+    pub(crate) fn resolve_experience_cases(
+        &self,
+        tenant: &TenantId,
+        ids: &[&str],
+    ) -> Result<Vec<crate::experience::ExperienceCase>> {
+        let conn = self.pool.get();
+        let mut stmt = conn.prepare_cached(
+            "SELECT ids.key, event.canonical_json
+             FROM json_each(?2) ids
+             CROSS JOIN task_artifacts p ON p.artifact_id = ids.value
+             CROSS JOIN task_artifacts event ON event.task_id = p.task_id
+             WHERE p.tenant_id = ?1 AND event.tenant_id = ?1",
+        )?;
+        let mut groups = vec![Vec::new(); ids.len()];
+        let mut rows = stmt.query(rusqlite::params![
+            tenant.as_str(),
+            serde_json::to_string(ids)?
+        ])?;
+        while let Some(row) = rows.next()? {
+            groups[row.get::<_, u32>(0)? as usize].push(row.get::<_, String>(1)?);
+        }
+        groups
+            .into_iter()
+            .zip(ids)
+            .map(|(group, id)| {
+                let events: Vec<TaskArtifact> = group
+                    .iter()
+                    .map(|json| serde_json::from_str(json))
+                    .collect::<serde_json::Result<_>>()?;
+                let problem = events
+                    .iter()
+                    .find(|event| event.artifact_id == *id)
+                    .cloned();
+                let problem = crate::experience::check_problem(id, problem)?;
+                crate::experience::case_from_events(problem, events)
+            })
+            .collect()
     }
 
     /// Fetch the canonical task artifact envelope by ID.

@@ -1173,6 +1173,7 @@ impl PersistentStore {
                 prev_data_version,
                 data_version,
             }) => {
+                self.metadata.lessons.invalidate();
                 warn!(
                     prev_data_version,
                     data_version,
@@ -1209,6 +1210,7 @@ impl PersistentStore {
                 ExternalMutationOutcome::External { repaired }
             }
             Err(error) => {
+                self.metadata.lessons.invalidate();
                 warn!(
                     error = %error,
                     "RYW external mutation probe failed; serving request without probe result"
@@ -1715,6 +1717,19 @@ impl Store for PersistentStore {
     async fn add_feedback(&self, feedback: FeedbackEntry) -> Result<()> {
         self.ensure_writable("add_feedback")?;
         self.metadata.insert_feedback(&feedback)
+    }
+
+    fn lesson_index(&self) -> Option<&crate::experience::LessonIndex> {
+        (cfg!(unix) && self._writer_lock.is_some() && self.external_mutation_probe.is_some())
+            .then_some(&self.metadata.lessons)
+    }
+
+    async fn resolve_experience_cases(
+        &self,
+        tenant: &TenantId,
+        ids: &[&str],
+    ) -> Result<Vec<crate::experience::ExperienceCase>> {
+        self.metadata.resolve_experience_cases(tenant, ids)
     }
 
     async fn add_task_artifact(

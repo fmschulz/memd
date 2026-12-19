@@ -149,10 +149,29 @@ struct Args {
     command: Option<CliCommand>,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args = Args::parse();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // A find client usually sends one request over a socket. The cold path
+    // uses blocking tasks for the model and graph, independent of this pool.
+    if matches!(
+        &args.command,
+        Some(CliCommand::Experience {
+            command: memd::cli::ExperienceCommand::Find { .. },
+            ..
+        })
+    ) && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+    {
+        runtime.worker_threads(2);
+    }
+    runtime
+        .enable_all()
+        .build()
+        .expect("start Tokio runtime")
+        .block_on(run(args));
+}
 
+async fn run(args: Args) {
     // Load configuration
     let config = load_config(args.config.as_deref()).unwrap_or_else(|e| {
         eprintln!("error: failed to load configuration: {}", e);
