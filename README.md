@@ -50,8 +50,10 @@ query-only instruction prefix.
 | Operations | Structured memory/task/artifact/context/code/debug ops | `memd call task.start --json '{...}'` |
 | Guardrails | Pin tenant/project scope and verify CLI-first agent wiring | `memd init`, `memd doctor` |
 
-Use `memd search --mode brief_project|resume_task|find_failures|find_decisions|find_evidence|find_highlights`
-when retrieval should bias toward persisted digests and canonical summaries.
+By default, `memd search` and `memd agent-context` rank task summaries
+alongside other project results. To favor digests and canonical summaries,
+pass `--mode` with `brief_project`, `resume_task`, `find_failures`,
+`find_decisions`, `find_evidence` or `find_highlights`.
 Use `--compact` and `--token-budget` to keep agent context small.
 Use memd 1.8.0 or later for experience commands.
 `memd experience find "error words"` needs no other flag: it names the

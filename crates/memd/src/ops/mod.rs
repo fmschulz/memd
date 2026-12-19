@@ -3430,16 +3430,13 @@ async fn candidate_chunk_ids_for_mode<S: Store>(
     mode: QueryMode,
     filters: &TaskSearchFilters,
     limit: usize,
-    refresh_digests: bool,
 ) -> Result<Vec<ChunkId>, McpError> {
     let mut filters_list = Vec::new();
     match mode {
         QueryMode::Generic => {}
         QueryMode::BriefProject => {
             if let Some(project_id) = filters.project_id.as_deref() {
-                if refresh_digests {
-                    ensure_project_brief_digest(store, tenant_id, project_id, true).await?;
-                }
+                ensure_project_brief_digest(store, tenant_id, project_id, true).await?;
                 filters_list.push(TaskSearchFilters {
                     artifact_kind: Some(ArtifactKind::Digest),
                     artifact_role: Some(DIGEST_ROLE_PROJECT_BRIEF.to_string()),
@@ -3454,9 +3451,7 @@ async fn candidate_chunk_ids_for_mode<S: Store>(
         }
         QueryMode::ResumeTask => {
             if let Some(task_id) = filters.task_id.as_deref() {
-                if refresh_digests {
-                    ensure_task_resume_digest(store, tenant_id, task_id).await?;
-                }
+                ensure_task_resume_digest(store, tenant_id, task_id).await?;
                 filters_list.push(TaskSearchFilters {
                     artifact_kind: Some(ArtifactKind::Digest),
                     artifact_role: Some(DIGEST_ROLE_TASK_RESUME.to_string()),
@@ -3470,10 +3465,7 @@ async fn candidate_chunk_ids_for_mode<S: Store>(
             }
         }
         QueryMode::FindFailures => {
-            if refresh_digests {
-                ensure_failure_library_digest(store, tenant_id, filters.project_id.as_deref())
-                    .await?;
-            }
+            ensure_failure_library_digest(store, tenant_id, filters.project_id.as_deref()).await?;
             filters_list.push(TaskSearchFilters {
                 artifact_kind: Some(ArtifactKind::Digest),
                 artifact_role: Some(DIGEST_ROLE_FAILURE_LIBRARY.to_string()),
@@ -3493,10 +3485,7 @@ async fn candidate_chunk_ids_for_mode<S: Store>(
             }
         }
         QueryMode::FindDecisions => {
-            if refresh_digests {
-                ensure_decision_library_digest(store, tenant_id, filters.project_id.as_deref())
-                    .await?;
-            }
+            ensure_decision_library_digest(store, tenant_id, filters.project_id.as_deref()).await?;
             filters_list.push(TaskSearchFilters {
                 artifact_kind: Some(ArtifactKind::Digest),
                 artifact_role: Some(DIGEST_ROLE_DECISION_LIBRARY.to_string()),
@@ -3516,10 +3505,7 @@ async fn candidate_chunk_ids_for_mode<S: Store>(
             }
         }
         QueryMode::FindEvidence => {
-            if refresh_digests {
-                ensure_evidence_library_digest(store, tenant_id, filters.project_id.as_deref())
-                    .await?;
-            }
+            ensure_evidence_library_digest(store, tenant_id, filters.project_id.as_deref()).await?;
             filters_list.push(TaskSearchFilters {
                 artifact_kind: Some(ArtifactKind::Digest),
                 artifact_role: Some(DIGEST_ROLE_EVIDENCE_LIBRARY.to_string()),
@@ -3535,10 +3521,8 @@ async fn candidate_chunk_ids_for_mode<S: Store>(
             }
         }
         QueryMode::FindHighlights => {
-            if refresh_digests {
-                ensure_highlight_library_digest(store, tenant_id, filters.project_id.as_deref())
-                    .await?;
-            }
+            ensure_highlight_library_digest(store, tenant_id, filters.project_id.as_deref())
+                .await?;
             filters_list.push(TaskSearchFilters {
                 artifact_kind: Some(ArtifactKind::Digest),
                 artifact_role: Some(DIGEST_ROLE_HIGHLIGHT_LIBRARY.to_string()),
@@ -3584,7 +3568,7 @@ async fn candidate_chunk_ids_for_tenants_and_mode<S: Store>(
                 }
             }
         }
-        let ids = candidate_chunk_ids_for_mode(store, tenant, mode, filters, limit, true).await?;
+        let ids = candidate_chunk_ids_for_mode(store, tenant, mode, filters, limit).await?;
         for id in ids {
             if seen.insert(id.clone()) {
                 out.push(id);
@@ -3622,7 +3606,7 @@ async fn search_task_projection_chunk_ids_for_tenants<S: Store>(
     Ok(out)
 }
 
-async fn summary_preferred_results_for_project_scopes<S: Store>(
+async fn typed_results_for_project_scopes<S: Store>(
     store: &S,
     scopes: &[ProjectSearchScope],
     query: &str,
@@ -3630,59 +3614,26 @@ async fn summary_preferred_results_for_project_scopes<S: Store>(
     limit: usize,
     ranking_time_ms: Option<i64>,
 ) -> Result<Vec<(MemoryChunk, f32)>, McpError> {
-    let has_project_scope = scopes.iter().any(|scope| scope.project_id.is_some());
-    // A generic search reads the digests that exist and never rebuilds them
-    // (it drops digest chunks from its results anyway); a typed mode refreshes
-    // the digest it serves.
-    let refresh_digests = mode != QueryMode::Generic;
-    let modes = if mode != QueryMode::Generic {
-        vec![mode]
-    } else if has_project_scope {
-        vec![
-            QueryMode::BriefProject,
-            QueryMode::FindFailures,
-            QueryMode::FindDecisions,
-            QueryMode::FindEvidence,
-            QueryMode::FindHighlights,
-        ]
-    } else {
-        Vec::new()
-    };
-
-    if modes.is_empty() || limit == 0 {
-        return Ok(Vec::new());
-    }
-
     let mut lists = Vec::with_capacity(scopes.len());
     for scope in scopes {
-        let mut all_ids = Vec::new();
-        let mut seen = HashSet::new();
-        for mode in &modes {
-            let ids = candidate_chunk_ids_for_mode(
-                store,
-                &scope.tenant_id,
-                *mode,
-                &TaskSearchFilters {
-                    project_id: scope.project_id.clone(),
-                    ..Default::default()
-                },
-                limit.saturating_mul(4),
-                refresh_digests,
-            )
-            .await?;
-            for id in ids {
-                if seen.insert(id.clone()) {
-                    all_ids.push(id);
-                }
-            }
-        }
+        let ids = candidate_chunk_ids_for_mode(
+            store,
+            &scope.tenant_id,
+            mode,
+            &TaskSearchFilters {
+                project_id: scope.project_id.clone(),
+                ..Default::default()
+            },
+            limit.saturating_mul(4),
+        )
+        .await?;
         let mut ranked = match ranking_time_ms {
             Some(ranking_time_ms) => {
                 store
                     .rerank_chunks_for_query_at(
                         &scope.tenant_id,
                         query,
-                        &all_ids,
+                        &ids,
                         limit,
                         ranking_time_ms,
                     )
@@ -3690,7 +3641,7 @@ async fn summary_preferred_results_for_project_scopes<S: Store>(
             }
             None => {
                 store
-                    .rerank_chunks_for_query(&scope.tenant_id, query, &all_ids, limit)
+                    .rerank_chunks_for_query(&scope.tenant_id, query, &ids, limit)
                     .await
             }
         }

@@ -1,5 +1,14 @@
 use super::*;
 
+// CROSS JOIN keeps SQLite on the chunk index before it looks up each artifact.
+pub(super) const ARTIFACT_LOOKUP_SQL: &str = "SELECT l.chunk_id, a.canonical_json
+     FROM artifact_links l
+     CROSS JOIN task_artifacts a ON a.artifact_id = l.artifact_id
+     WHERE a.tenant_id = ?1
+       AND l.link_kind = 'retrieval_projection'
+       AND l.chunk_id IN (SELECT value FROM json_each(?2))
+     ORDER BY l.chunk_id, l.rowid";
+
 impl SqliteMetadataStore {
     /// Insert the canonical task artifact envelope plus normalized side rows.
     pub fn insert_task_artifact_bundle(
@@ -831,6 +840,7 @@ impl SqliteMetadataStore {
     }
 
     /// Resolve canonical artifacts for retrieval projection chunk IDs.
+    /// If a chunk has multiple owners in this tenant, the highest link rowid wins.
     pub fn resolve_artifacts_for_chunks(
         &self,
         tenant_id: &TenantId,
@@ -841,31 +851,10 @@ impl SqliteMetadataStore {
             return Ok(resolved);
         }
 
-        let placeholders = (0..chunk_ids.len())
-            .map(|idx| format!("?{}", idx + 2))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let sql = format!(
-            "SELECT l.chunk_id, a.canonical_json
-             FROM artifact_links l
-             JOIN task_artifacts a
-               ON a.artifact_id = l.artifact_id
-             WHERE a.tenant_id = ?1
-               AND l.link_kind = 'retrieval_projection'
-               AND l.chunk_id IN ({})",
-            placeholders
-        );
-
-        let mut params = Vec::with_capacity(chunk_ids.len() + 1);
-        params.push(rusqlite::types::Value::Text(tenant_id.as_str().to_string()));
-        for chunk_id in chunk_ids {
-            params.push(rusqlite::types::Value::Text(chunk_id.to_string()));
-        }
-
+        let ids = serde_json::to_string(chunk_ids)?;
         let conn = self.pool.get();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+        let mut stmt = conn.prepare_cached(ARTIFACT_LOOKUP_SQL)?;
+        let rows = stmt.query_map([tenant_id.as_str(), &ids], |row| {
             Ok((row.get::<usize, String>(0)?, row.get::<usize, String>(1)?))
         })?;
 

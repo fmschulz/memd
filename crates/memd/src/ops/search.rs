@@ -56,20 +56,19 @@ pub async fn handle_memory_search<S: Store>(
     .await?;
     let exact_candidates =
         exact_lexical_candidates_for_project_scopes(store, &project_scopes, &params.query).await?;
-    let preferred = summary_preferred_results_for_project_scopes(
-        store,
-        &project_scopes,
-        &params.query,
-        mode,
-        params.k.min(8),
-        params.ranking_time_ms,
-    )
-    .await?;
-    let mut merged = merge_preferred_and_raw(
-        preferred,
-        merge_scored_chunk_lists(vec![exact_candidates, scored_chunks], fetch_k),
-        fetch_k,
-    );
+    let mut merged = merge_scored_chunk_lists(vec![exact_candidates, scored_chunks], fetch_k);
+    if mode != QueryMode::Generic {
+        let preferred = typed_results_for_project_scopes(
+            store,
+            &project_scopes,
+            &params.query,
+            mode,
+            params.k.min(8),
+            params.ranking_time_ms,
+        )
+        .await?;
+        merged = merge_preferred_and_raw(preferred, merged, fetch_k);
+    }
     if should_run_lexical_overlap_rescue(&merged, &params.query, params.k) {
         let lexical_candidates = lexical_overlap_candidates_for_project_scopes(
             store,

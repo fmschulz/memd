@@ -4407,6 +4407,41 @@ async fn memory_store_lists_one_project_in_pages() {
 }
 
 #[tokio::test]
+async fn generic_project_search_ranks_exact_document_above_partial_task_match() {
+    let (store, _dir) = make_sparse_persistent_store();
+    let tenant = TenantId::new("generic_ranking").unwrap();
+    let project = "proj_generic";
+    let text = "readonly alpha token";
+    store
+        .add(project_chunk(&tenant, project, text, 1))
+        .await
+        .unwrap();
+    let mut decision = TaskArtifact::new_decision(tenant.clone(), "task-generic");
+    decision.project_id = ProjectId::new(Some(project.to_string()));
+    decision.summary = Some("Use readonly access for exports".to_string());
+    let projections = build_task_projections(&decision);
+    store
+        .add_task_artifact(decision, projections)
+        .await
+        .unwrap();
+
+    let result = handle_memory_search(
+        &store,
+        SearchParams {
+            tenant_id: tenant.to_string(),
+            query: "readonly alpha".to_string(),
+            project_id: Some(project.to_string()),
+            k: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let payload: SearchResult = parse_tool_payload(&result);
+    assert_eq!(payload.results[0].text, text);
+}
+
+#[tokio::test]
 async fn generic_project_search_does_not_write_digests() {
     let (store, _dir) = make_sparse_persistent_store();
     let tenant = TenantId::new("generic_no_digest").unwrap();

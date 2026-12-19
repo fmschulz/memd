@@ -239,6 +239,123 @@ fn regression_store_unknown_legacy_deletion_time_gets_full_grace_once() {
     );
 }
 
+#[test]
+fn resolve_artifacts_for_chunks_only_returns_requested_tenant_projections() {
+    let store = SqliteMetadataStore::open_in_memory().unwrap();
+    let tenant = TenantId::new("tenant_a").unwrap();
+    let other = TenantId::new("tenant_b").unwrap();
+    let artifact = TaskArtifact::new_digest(tenant.clone(), "task", "key", "project_brief");
+    let foreign =
+        TaskArtifact::new_digest(other.clone(), "other_task", "other_key", "project_brief");
+    let (first, second, part) = (ChunkId::new(), ChunkId::new(), ChunkId::new());
+    store
+        .insert_task_artifact_bundle(
+            &artifact,
+            &[first.to_string(), second.to_string()],
+            &[],
+            &[part.to_string()],
+        )
+        .unwrap();
+    store
+        .insert_task_artifact_bundle(&foreign, &[first.to_string()], &[], &[])
+        .unwrap();
+
+    assert!(store
+        .resolve_artifacts_for_chunks(&tenant, &[])
+        .unwrap()
+        .is_empty());
+    let ids = [
+        second.clone(),
+        first.clone(),
+        part,
+        ChunkId::new(),
+        first.clone(),
+    ];
+    assert_eq!(
+        store.resolve_artifacts_for_chunks(&tenant, &ids).unwrap(),
+        HashMap::from([
+            (first.to_string(), artifact.clone()),
+            (second.to_string(), artifact)
+        ])
+    );
+    assert_eq!(
+        store.resolve_artifacts_for_chunks(&other, &ids).unwrap(),
+        HashMap::from([(first.to_string(), foreign)])
+    );
+}
+
+#[test]
+fn resolve_artifacts_for_chunks_last_link_wins_for_shared_chunk() {
+    let store = SqliteMetadataStore::open_in_memory().unwrap();
+    let tenant = TenantId::new("tenant_a").unwrap();
+    let chunk = ChunkId::new();
+    let first = TaskArtifact::new_digest(tenant.clone(), "first", "key1", "project_brief");
+    let last = TaskArtifact::new_digest(tenant.clone(), "last", "key2", "project_brief");
+    store
+        .pool
+        .get()
+        .pragma_update(None, "reverse_unordered_selects", true)
+        .unwrap();
+    for artifact in [&first, &last, &first] {
+        store
+            .insert_task_artifact_bundle(artifact, &[chunk.to_string()], &[], &[])
+            .unwrap();
+        let resolved = store
+            .resolve_artifacts_for_chunks(&tenant, std::slice::from_ref(&chunk))
+            .unwrap();
+        assert_eq!(
+            resolved[&chunk.to_string()].artifact_id,
+            artifact.artifact_id
+        );
+    }
+}
+
+#[test]
+fn resolve_artifacts_for_chunks_exceeds_sqlite_parameter_limit() {
+    let store = SqliteMetadataStore::open_in_memory().unwrap();
+    let tenant = TenantId::new("tenant_a").unwrap();
+    let artifact = TaskArtifact::new_digest(tenant.clone(), "task", "key", "project_brief");
+    let ids: Vec<_> = (0..32_767).map(|_| ChunkId::new()).collect();
+    let hit = ids.last().unwrap().to_string();
+    store
+        .insert_task_artifact_bundle(&artifact, std::slice::from_ref(&hit), &[], &[])
+        .unwrap();
+    assert_eq!(
+        store.resolve_artifacts_for_chunks(&tenant, &ids).unwrap(),
+        HashMap::from([(hit, artifact)])
+    );
+}
+
+#[test]
+fn resolve_artifacts_for_chunks_looks_up_links_before_artifacts() {
+    let store = SqliteMetadataStore::open_in_memory().unwrap();
+    let conn = store.pool.get();
+    let sql = format!("EXPLAIN QUERY PLAN {}", super::tasks::ARTIFACT_LOOKUP_SQL);
+    let mut statement = conn.prepare(&sql).unwrap();
+    let plan = statement
+        .query_map(["tenant_a", "[]"], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+    let mut searches = plan.iter().filter(|line| line.starts_with("SEARCH "));
+    assert!(
+        searches
+            .next()
+            .is_some_and(|line| line.contains("idx_artifact_links_chunk")),
+        "{plan:?}"
+    );
+    assert!(
+        searches
+            .next()
+            .is_some_and(|line| line.contains("artifact_id=")),
+        "{plan:?}"
+    );
+}
+
 /// A replaced digest drops the part links of its old version and supersedes
 /// the old continuation rows, like its old primary rows.
 #[test]

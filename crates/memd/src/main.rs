@@ -444,6 +444,17 @@ mod tests {
 
     #[test]
     fn bge_small_cli_and_variant_resolution() {
+        // Clap builds all subcommands in one debug frame. Give this parser
+        // check the same stack space as the CLI's main thread on Linux.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(check_bge_small_cli)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_bge_small_cli() {
         let args = Args::try_parse_from([
             "memd",
             "--embedding-model",
