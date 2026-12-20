@@ -170,6 +170,12 @@ enum CaseState {
 /// Shared lessons of one machine that a call resolves, newest first.
 pub const HOST_LESSON_WINDOW: usize = 50;
 
+/// Maximum age of a host lesson shown in startup `Host Gotchas` when a wall
+/// clock is supplied. Older lessons stay searchable via `memd experience find`.
+const HOST_LESSON_MAX_AGE_MS: i64 = 90 * 86_400_000;
+const HOST_LESSON_DECAY_HALF_AGE_MS: i64 = 30 * 86_400_000;
+const HOST_LESSON_DECAY_ZERO_AGE_MS: i64 = 60 * 86_400_000;
+
 /// One shared lesson recorded for the current machine.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct HostLesson {
@@ -218,6 +224,30 @@ pub async fn recent_host_lessons<S: Store + ?Sized>(
     exclude_problem_ids: &[String],
     limit: usize,
 ) -> Result<Vec<HostLesson>> {
+    recent_host_lessons_at(
+        store,
+        tenant_id,
+        host_machine,
+        exclude_problem_ids,
+        limit,
+        None,
+    )
+    .await
+}
+
+/// Like [`recent_host_lessons`], with optional wall-clock freshness decay for
+/// startup `memory.md` digests: when `now_ms` is `Some`, lessons older than 90
+/// days are omitted from the startup list (they remain in `experience find`),
+/// and `helped - 2 * failed` decays after 30 days (halved) and 60 days (zero)
+/// so newer host lessons can surface.
+pub async fn recent_host_lessons_at<S: Store + ?Sized>(
+    store: &S,
+    tenant_id: &TenantId,
+    host_machine: &str,
+    exclude_problem_ids: &[String],
+    limit: usize,
+    now_ms: Option<i64>,
+) -> Result<Vec<HostLesson>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -264,7 +294,7 @@ pub async fn recent_host_lessons<S: Store + ?Sized>(
     candidates.truncate(HOST_LESSON_WINDOW);
 
     let mut cases: HashMap<String, Option<ExperienceCase>> = HashMap::new();
-    let mut lessons = Vec::new();
+    let mut lessons: Vec<(i64, HostLesson)> = Vec::new();
     for artifact in candidates {
         let Some(lesson) = artifact.experience.as_ref().and_then(lesson_from_event) else {
             continue;
@@ -292,24 +322,50 @@ pub async fn recent_host_lessons<S: Store + ?Sized>(
         if case.retired.is_some() || !case.lesson_conflicts.is_empty() || !current {
             continue;
         }
-        lessons.push(HostLesson {
-            problem_id: lesson.problem_id.clone(),
-            lesson_id: artifact.artifact_id.clone(),
-            shared_id: shared_id_of(&artifact),
-            outcomes: case.outcomes,
-            created_at_ms: artifact.timestamp_created,
-            lesson: lesson.clone(),
-        });
+        // Use the earlier of event time and store creation time so old imported
+        // lessons do not masquerade as newly observed host gotchas.
+        let observed_ms = event_time(&artifact).min(artifact.timestamp_created);
+        if let Some(now) = now_ms {
+            if observed_ms > 0 && now.saturating_sub(observed_ms) > HOST_LESSON_MAX_AGE_MS {
+                continue;
+            }
+        }
+        lessons.push((
+            observed_ms,
+            HostLesson {
+                problem_id: lesson.problem_id.clone(),
+                lesson_id: artifact.artifact_id.clone(),
+                shared_id: shared_id_of(&artifact),
+                outcomes: case.outcomes,
+                created_at_ms: artifact.timestamp_created,
+                lesson: lesson.clone(),
+            },
+        ));
     }
-    let net_helped = |lesson: &HostLesson| {
-        lesson
+    let net_helped = |observed_ms: i64, lesson: &HostLesson| {
+        let raw = lesson
             .outcomes
             .helped
-            .saturating_sub(lesson.outcomes.failed.saturating_mul(2))
+            .saturating_sub(lesson.outcomes.failed.saturating_mul(2));
+        let Some(now) = now_ms else {
+            return raw;
+        };
+        let age = if observed_ms > 0 {
+            now.saturating_sub(observed_ms)
+        } else {
+            0
+        };
+        if age > HOST_LESSON_DECAY_ZERO_AGE_MS {
+            0
+        } else if age > HOST_LESSON_DECAY_HALF_AGE_MS {
+            raw / 2
+        } else {
+            raw
+        }
     };
-    lessons.sort_by(|left, right| {
-        net_helped(right)
-            .cmp(&net_helped(left))
+    lessons.sort_by(|(left_obs, left), (right_obs, right)| {
+        net_helped(*right_obs, right)
+            .cmp(&net_helped(*left_obs, left))
             .then_with(|| {
                 let executed =
                     |lesson: &HostLesson| lesson.lesson.evidence == LessonEvidence::Executed;
@@ -319,5 +375,5 @@ pub async fn recent_host_lessons<S: Store + ?Sized>(
             .then_with(|| right.lesson_id.cmp(&left.lesson_id))
     });
     lessons.truncate(limit);
-    Ok(lessons)
+    Ok(lessons.into_iter().map(|(_, lesson)| lesson).collect())
 }

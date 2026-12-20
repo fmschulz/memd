@@ -30,8 +30,8 @@ pub use recall::{
     SEMANTIC_MIN_SCORE,
 };
 pub use recent::{
-    recent_host_lessons, recent_lessons, HostLesson, LessonSkip, RecentLesson, HOST_LESSON_WINDOW,
-    LESSON_WINDOW, MAX_CASE_ARTIFACTS,
+    recent_host_lessons, recent_host_lessons_at, recent_lessons, HostLesson, LessonSkip,
+    RecentLesson, HOST_LESSON_WINDOW, LESSON_WINDOW, MAX_CASE_ARTIFACTS,
 };
 pub use reflect::{reflect, ReflectCase, ReflectQuery, Reflection};
 pub(crate) use validation::{
@@ -665,17 +665,12 @@ pub(crate) fn check_problem(
     Ok(problem)
 }
 
-#[cfg(all(test, unix))]
-thread_local! { static CASE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
 /// Build the current view of a case from its problem and the artifacts of its
 /// task. Artifacts without an experience event are ignored.
 pub(crate) fn case_from_events(
     problem: TaskArtifact,
     events: Vec<TaskArtifact>,
 ) -> Result<ExperienceCase> {
-    #[cfg(all(test, unix))]
-    CASE_BUILDS.with(|n| n.set(n.get() + 1));
     let mut events = events
         .into_iter()
         .filter(|artifact| artifact.experience.is_some())

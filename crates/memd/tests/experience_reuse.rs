@@ -4,10 +4,11 @@
 use std::path::Path;
 
 use memd::experience::{
-    export_bundle, import_bundle, recent_host_lessons, record_case, record_cases_jsonl,
-    record_outcome, reflect, resolve_case, retire_case, retrieve_lessons, CaseFile, ExperienceCase,
-    ExperienceContext, ExperienceEvent, ExperienceOutcomeKind, LessonQuery, LessonRecall,
-    NoteOutcome, OutcomeCounts, RecallAbstention, ReflectQuery, SEMANTIC_MIN_SCORE,
+    export_bundle, import_bundle, recent_host_lessons, recent_host_lessons_at, record_case,
+    record_cases_jsonl, record_outcome, reflect, resolve_case, retire_case, retrieve_lessons,
+    CaseFile, ExperienceCase, ExperienceContext, ExperienceEvent, ExperienceOutcomeKind,
+    LessonQuery, LessonRecall, NoteOutcome, OutcomeCounts, RecallAbstention, ReflectQuery,
+    SEMANTIC_MIN_SCORE,
 };
 use memd::store::persistent::{PersistentStore, PersistentStoreConfig};
 use memd::store::{ExternalMutationOutcome, MemoryStore, Store};
@@ -1021,6 +1022,17 @@ async fn host_lessons_are_the_shared_active_lessons_of_the_machine_best_first() 
         .unwrap();
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].problem_id, helped.problem_id);
+
+    // Wall-clock freshness: a 100-day-old host lesson leaves startup Host Gotchas,
+    // and a 65-day-old lesson loses its helped boost against a fresh lesson.
+    let now = found[0].created_at_ms + 100 * 86_400_000;
+    let expired = recent_host_lessons_at(&store, &tenant(), "dori", &[], 10, Some(now))
+        .await
+        .unwrap();
+    assert!(
+        expired.is_empty(),
+        "host lessons older than 90d should expire from startup digest"
+    );
 }
 
 #[tokio::test]

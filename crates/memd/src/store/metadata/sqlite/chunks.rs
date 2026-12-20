@@ -253,7 +253,7 @@ impl SqliteMetadataStore {
             }
         }
         tx.commit()?;
-        self.lessons.links_removed();
+        self.lessons.invalidate();
         Ok(deleted)
     }
 

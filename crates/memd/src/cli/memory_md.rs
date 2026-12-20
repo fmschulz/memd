@@ -30,7 +30,7 @@ mod digest_scope_tests;
 #[cfg(test)]
 mod tests;
 
-use crate::experience::{recent_host_lessons, recent_lessons, HostLesson, RecentLesson};
+use crate::experience::{recent_host_lessons_at, recent_lessons, HostLesson, RecentLesson};
 pub(super) use action::explicit_agent_action;
 use collect::{collect_project_state, memory_state_from_scan};
 use evaluate::evaluate_agent_usefulness;
@@ -39,7 +39,7 @@ use rank::build_repo_index;
 use rank::{
     dedupe_ranked_window, digest_scope, filter_startup_takeaways, recompute_union_priorities,
     reconcile_candidate_explanations, scan_takeaway_candidates, sort_takeaways,
-    suppress_finishes_covered_by_libraries, suppress_repo_covered,
+    suppress_finishes_covered_by_libraries, suppress_repo_covered, suppress_stale_unused_takeaways,
     suppress_unrelated_machine_takeaways, ScanOutcome, ScopedSuppressionReasons,
 };
 use render::render_memory_md;
@@ -56,6 +56,9 @@ const HIT_WINDOW_DAYS: u32 = 30;
 
 /// Age in ms above which a chunk with zero hits is considered stale.
 const STALE_CHUNK_AGE_MS: i64 = 30 * 86_400_000;
+/// Age in ms above which an unused, non-durable chunk leaves startup `memory.md`
+/// (it stays searchable via `memd search`).
+const EXPIRE_STARTUP_AGE_MS: i64 = 90 * 86_400_000;
 /// Page size of the listed-chunk scan (stores without metadata rows).
 const READABLE_SCAN_PAGE_SIZE: usize = 1_000;
 /// Shared lessons of the current machine shown in `Host Gotchas`.
@@ -224,6 +227,11 @@ pub(super) async fn refresh_memory_md_with_health<S: Store>(
         for (chunk_id, reason) in filter_startup_takeaways(takeaways) {
             union_suppressed.insert((section.to_string(), chunk_id), reason);
         }
+        for (chunk_id, reason) in
+            suppress_stale_unused_takeaways(takeaways, &hit_stats, &outcome_priors, ranking_now_ms)
+        {
+            union_suppressed.insert((section.to_string(), chunk_id), reason);
+        }
     }
     union_suppressed.extend(suppress_unrelated_machine_takeaways(&mut global_takeaways));
     let output_path = if options.output.is_absolute() {
@@ -282,7 +290,9 @@ pub(super) async fn refresh_memory_md_with_health<S: Store>(
         .map(|lesson| lesson.problem_id.clone())
         .collect::<Vec<_>>();
     let host_lessons = match options.host.as_deref().filter(|_| lesson_limit > 0) {
-        Some(host) => host_lessons(store, &tenant, host, &shown_problem_ids).await?,
+        Some(host) => {
+            host_lessons(store, &tenant, host, &shown_problem_ids, ranking_now_ms).await?
+        }
         None => Vec::new(),
     };
     let rendered = render_memory_md(
@@ -367,8 +377,18 @@ async fn host_lessons<S: Store>(
     tenant: &TenantId,
     host: &str,
     shown_problem_ids: &[String],
+    now_ms: i64,
 ) -> Result<Vec<HostLesson>> {
-    match recent_host_lessons(store, tenant, host, shown_problem_ids, HOST_LESSON_LIMIT).await {
+    match recent_host_lessons_at(
+        store,
+        tenant,
+        host,
+        shown_problem_ids,
+        HOST_LESSON_LIMIT,
+        Some(now_ms),
+    )
+    .await
+    {
         Err(error) if is_unsupported_store_capability(&error) => Ok(Vec::new()),
         result => result,
     }

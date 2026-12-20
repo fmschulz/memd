@@ -1122,6 +1122,144 @@ fn priority_score_demotes_unused_old_chunks() {
 }
 
 #[test]
+fn stale_consolidated_fact_loses_library_bonus_to_fresh_decision() {
+    let counts = HashMap::new();
+    let hits: HashMap<String, HitStats> = HashMap::new();
+    let priors = HashMap::new();
+    let now_ms = 200 * 86_400_000_i64;
+
+    let mut old_consolidated = make_takeaway(
+        "old-cons",
+        "Decision: old July architecture note.",
+        vec!["kind:consolidated", "priority:9"],
+        "summary",
+    );
+    old_consolidated.timestamp_created = now_ms - 120 * 86_400_000;
+
+    let mut fresh_decision = make_takeaway(
+        "fresh-dec",
+        "Decision: new December architecture note.",
+        vec!["kind:decision", "priority:8"],
+        "decision",
+    );
+    fresh_decision.timestamp_created = now_ms - 2 * 86_400_000;
+
+    let old_bd = priority_breakdown(&old_consolidated, &counts, &hits, &priors, now_ms);
+    let fresh_bd = priority_breakdown(&fresh_decision, &counts, &hits, &priors, now_ms);
+    assert_eq!(
+        old_bd.library_bonus, 0.0,
+        "stale unused consolidated chunk must lose library_bonus"
+    );
+    assert!(
+        fresh_bd.total > old_bd.total,
+        "fresh decision must outrank 120d unused consolidated fact: fresh={}, old={}",
+        fresh_bd.total,
+        old_bd.total
+    );
+}
+
+#[test]
+fn project_owned_consolidated_and_always_prose_do_not_leak_machine_wide() {
+    let mut proj_consolidated = make_takeaway(
+        "proj-cons",
+        "Project-only pipeline fix for LitNews.",
+        vec!["kind:consolidated", "priority:9"],
+        "summary",
+    );
+    proj_consolidated.project_id = Some("litnews".to_string());
+    assert!(
+        !is_machine_wide_startup_relevant(&proj_consolidated),
+        "project-owned consolidated chunk must not leak into Machine-Wide Fact Library"
+    );
+
+    let mut proj_always_prose = make_takeaway(
+        "proj-prose",
+        "We should always check the local fixture before merging this repo.",
+        vec!["kind:decision", "priority:8"],
+        "decision",
+    );
+    proj_always_prose.project_id = Some("other-repo".to_string());
+    assert!(
+        !is_machine_wide_startup_relevant(&proj_always_prose),
+        "loose prose containing 'always ' must not promote project facts to Machine-Wide"
+    );
+
+    let mut explicit_global = make_takeaway(
+        "explicit-global",
+        "Use uv instead of system Python.",
+        vec!["global", "priority:9"],
+        "decision",
+    );
+    explicit_global.project_id = Some("controlcenter".to_string());
+    assert!(is_machine_wide_startup_relevant(&explicit_global));
+
+    let mut unscoped = make_takeaway(
+        "unscoped",
+        "Tenant-wide policy note.",
+        vec!["kind:decision"],
+        "decision",
+    );
+    unscoped.project_id = None;
+    assert!(is_machine_wide_startup_relevant(&unscoped));
+}
+
+#[test]
+fn suppress_stale_unused_drops_old_unhit_facts_but_preserves_durable_and_recently_hit() {
+    let now_ms = 200 * 86_400_000_i64;
+    let mut old_unused = make_takeaway(
+        "old-unused",
+        "Old June decision never accessed.",
+        vec!["kind:decision", "priority:9"],
+        "decision",
+    );
+    old_unused.timestamp_created = now_ms - 120 * 86_400_000;
+
+    let mut old_durable = make_takeaway(
+        "old-durable",
+        "Permanent invariant.",
+        vec!["kind:decision", "retention:durable"],
+        "decision",
+    );
+    old_durable.timestamp_created = now_ms - 150 * 86_400_000;
+
+    let mut old_hit = make_takeaway(
+        "old-hit",
+        "Frequently retrieved note.",
+        vec!["kind:decision"],
+        "decision",
+    );
+    old_hit.timestamp_created = now_ms - 150 * 86_400_000;
+
+    let mut fresh = make_takeaway(
+        "fresh",
+        "Recent decision.",
+        vec!["kind:decision"],
+        "decision",
+    );
+    fresh.timestamp_created = now_ms - 10 * 86_400_000;
+
+    let mut hits = HashMap::new();
+    hits.insert(
+        "old-hit".to_string(),
+        HitStats {
+            exposure_count: 1,
+            rendered_count: 1,
+            last_ts_ms: now_ms - 86_400_000,
+        },
+    );
+    let priors = HashMap::new();
+    let mut takeaways = vec![old_unused, old_durable, old_hit, fresh];
+    let suppressed = suppress_stale_unused_takeaways(&mut takeaways, &hits, &priors, now_ms);
+
+    assert_eq!(
+        suppressed.get("old-unused").map(String::as_str),
+        Some("stale_unused")
+    );
+    let kept: Vec<&str> = takeaways.iter().map(|t| t.chunk_id.as_str()).collect();
+    assert_eq!(kept, vec!["old-durable", "old-hit", "fresh"]);
+}
+
+#[test]
 fn generated_digest_candidates_are_skipped_from_takeaways() {
     let tags = vec![
         "task:status:generated".to_string(),

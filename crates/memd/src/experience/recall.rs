@@ -131,12 +131,6 @@ impl LessonIndex {
         state.cases.clear();
     }
 
-    pub(crate) fn links_removed(&self) {
-        let mut state = self.0.lock();
-        state.generation += 1;
-        state.scopes.clear();
-    }
-
     pub(crate) fn committed(&self, artifact: &TaskArtifact, links_changed: bool) {
         let mut state = self.0.lock();
         state.generation += 1;
@@ -148,6 +142,34 @@ impl LessonIndex {
         state
             .cases
             .retain(|_, case| case.task_id != artifact.task_id);
+    }
+
+    fn publish(
+        &self,
+        generation: u64,
+        scope: Scope,
+        ids: Arc<[Problem]>,
+        cases: &[Arc<CurrentCase>],
+        mut missing: Vec<usize>,
+    ) -> bool {
+        const MAX_SCOPES: usize = 16;
+        const MAX_CASES: usize = 8192;
+        let mut state = self.0.lock();
+        if state.generation != generation {
+            return false;
+        }
+        if state.scopes.len() >= MAX_SCOPES && !state.scopes.contains_key(&scope) {
+            state.scopes.clear();
+        }
+        if state.cases.len() + missing.len() > MAX_CASES {
+            state.cases.clear();
+            missing = (0..ids.len()).collect();
+        }
+        for i in missing {
+            state.cases.insert(ids[i].clone(), cases[i].clone());
+        }
+        state.scopes.insert(scope, ids);
+        true
     }
 }
 
@@ -161,6 +183,7 @@ struct CurrentCase {
 
 struct Current {
     artifact: TaskArtifact,
+    lesson: ConditionalLesson,
     symptoms: HashSet<String>,
     guidance: HashSet<String>,
 }
@@ -181,7 +204,8 @@ impl CurrentCase {
                 continue;
             }
             let lesson = lesson_from_event(required_event(&artifact)?)
-                .expect("current lesson head must contain lesson data");
+                .expect("current lesson head must contain lesson data")
+                .clone();
             heads.push(Current {
                 symptoms: lesson
                     .symptom_terms
@@ -189,6 +213,7 @@ impl CurrentCase {
                     .flat_map(|term| lexical_tokens(term))
                     .collect(),
                 guidance: lexical_tokens(&lesson.guidance),
+                lesson,
                 artifact,
             });
         }
@@ -208,7 +233,6 @@ async fn current_cases<S: Store + ?Sized>(
 ) -> Result<Vec<Arc<CurrentCase>>> {
     // These bounds limit retained state only. Larger queries still resolve
     // every problem and keep every conflict until ranking is complete.
-    const MAX_SCOPES: usize = 16;
     const MAX_CASES: usize = 8192;
     let index = store.lesson_index();
     let scope = (
@@ -258,20 +282,7 @@ async fn current_cases<S: Store + ?Sized>(
     if let Some(index) =
         index.filter(|_| ids.len() <= MAX_CASES && (scope_miss || !missing.is_empty()))
     {
-        let mut state = index.0.lock();
-        if state.generation == generation {
-            if state.scopes.len() >= MAX_SCOPES && !state.scopes.contains_key(&scope) {
-                state.scopes.clear();
-            }
-            if state.cases.len() + missing.len() > MAX_CASES {
-                state.cases.clear();
-                missing = (0..ids.len()).collect();
-            }
-            for i in missing {
-                state.cases.insert(ids[i].clone(), cases[i].clone());
-            }
-            state.scopes.insert(scope, ids);
-        }
+        index.publish(generation, scope, ids, &cases, missing);
     }
     Ok(cases)
 }
@@ -279,6 +290,7 @@ async fn current_cases<S: Store + ?Sized>(
 /// A match and the sort keys that are not part of the output.
 struct Ranked {
     item: ApplicableLesson,
+    conflicts_with: Vec<String>,
     on_preferred_machine: bool,
 }
 
@@ -318,8 +330,7 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
     for case in &cases {
         for entry in &case.heads {
             let artifact = &entry.artifact;
-            let lesson = lesson_from_event(required_event(artifact)?)
-                .expect("current lesson head must contain lesson data");
+            let lesson = &entry.lesson;
             if !scope_matches(artifact, lesson, &query) {
                 continue;
             }
@@ -343,6 +354,7 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
             };
             matches.push(Ranked {
                 on_preferred_machine: on_machine(lesson, query.prefer_machine.as_deref()),
+                conflicts_with: lesson.conflicts_with.clone(),
                 item: ApplicableLesson {
                     artifact: artifact.clone(),
                     lexical_score,
@@ -388,9 +400,7 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
     let mut explicit_conflicts = BTreeSet::new();
     for ranked in &matches {
         let artifact = &ranked.item.artifact;
-        let lesson = lesson_from_event(required_event(artifact)?)
-            .expect("matched artifact must be a lesson");
-        for conflict_id in &lesson.conflicts_with {
+        for conflict_id in &ranked.conflicts_with {
             if matched_ids.contains(conflict_id.as_str()) {
                 explicit_conflicts.insert(artifact.artifact_id.clone());
                 explicit_conflicts.insert(conflict_id.clone());
@@ -642,7 +652,6 @@ pub(super) const EXHAUSTIVE_LIMIT: usize = usize::MAX / 2;
 async fn warm_queries_rebuild_only_changed_cases() {
     use crate::experience::{
         record_case, record_outcome, CaseFile, ExperienceContext, ExperienceOutcomeKind,
-        CASE_BUILDS,
     };
     use crate::store::persistent::{PersistentStore, PersistentStoreConfig};
 
@@ -665,9 +674,10 @@ async fn warm_queries_rebuild_only_changed_cases() {
         }))
         .unwrap()
     };
-    record_case(&store, context.clone(), case("quota"), None, true)
+    let first_problem = record_case(&store, context.clone(), case("quota"), None, true)
         .await
-        .unwrap();
+        .unwrap()
+        .problem_id;
     let mut query: LessonQuery =
         serde_json::from_str(r#"{"tenant_id":"tenant","project_id":"proj","symptom":"timeout"}"#)
             .unwrap();
@@ -677,34 +687,93 @@ async fn warm_queries_rebuild_only_changed_cases() {
             reason: RecallAbstention::NoMatch
         }
     );
-    let problem = record_case(&store, context.clone(), case("timeout"), None, true)
+    let cached_ptr = |problem_id: &str| {
+        let tenant = TenantId::new("tenant").unwrap();
+        store
+            .lesson_index()
+            .unwrap()
+            .0
+            .lock()
+            .cases
+            .get(&(tenant, problem_id.to_string()))
+            .cloned()
+    };
+    let first_before = cached_ptr(&first_problem).expect("first case should be cached");
+
+    let second_problem = record_case(&store, context.clone(), case("timeout"), None, true)
         .await
         .unwrap()
         .problem_id;
-    CASE_BUILDS.set(0);
     assert!(matches!(
         retrieve_lessons(&store, query.clone()).await.unwrap(),
         LessonRecall::Matches { .. }
     ));
-    assert_eq!(CASE_BUILDS.get(), 1);
-    CASE_BUILDS.set(0);
+    let first_after_insert = cached_ptr(&first_problem).expect("first case stays cached");
+    let second_before = cached_ptr(&second_problem).expect("second case should be cached");
+    assert!(Arc::ptr_eq(&first_before, &first_after_insert));
+
     query.symptom = "quota".into();
     retrieve_lessons(&store, query.clone()).await.unwrap();
-    assert_eq!(CASE_BUILDS.get(), 0);
+    assert!(Arc::ptr_eq(
+        &first_after_insert,
+        &cached_ptr(&first_problem).unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &second_before,
+        &cached_ptr(&second_problem).unwrap()
+    ));
+
     record_outcome(
         &store,
         context,
-        &problem,
+        &second_problem,
         ExperienceOutcomeKind::Helped,
         None,
     )
     .await
     .unwrap();
-    CASE_BUILDS.set(0);
     query.symptom = "timeout".into();
     let LessonRecall::Matches { lessons } = retrieve_lessons(&store, query).await.unwrap() else {
         panic!("expected matching lesson")
     };
     assert_eq!(lessons[0].outcomes.unwrap().helped, 1);
-    assert_eq!(CASE_BUILDS.get(), 1);
+    // Unchanged first case was reused; mutated second case was rebuilt.
+    assert!(Arc::ptr_eq(
+        &first_after_insert,
+        &cached_ptr(&first_problem).unwrap()
+    ));
+    assert!(!Arc::ptr_eq(
+        &second_before,
+        &cached_ptr(&second_problem).unwrap()
+    ));
+}
+
+#[test]
+fn stale_generation_publish_is_discarded() {
+    let index = LessonIndex::default();
+    let generation = index.0.lock().generation;
+    let tenant = TenantId::new("tenant").unwrap();
+    let scope = (tenant.clone(), ProjectId::from("proj"), true);
+    let ids: Arc<[Problem]> = Arc::from([(tenant.clone(), "prob-1".to_string())]);
+    let case = Arc::new(CurrentCase {
+        task_id: "task-1".to_string(),
+        heads: Vec::new(),
+        conflicts: Vec::new(),
+        outcomes: OutcomeCounts::default(),
+        retired: None,
+    });
+
+    // A concurrent commit or invalidation bumps the generation before publish.
+    index.invalidate();
+    let published = index.publish(
+        generation,
+        scope.clone(),
+        ids.clone(),
+        std::slice::from_ref(&case),
+        vec![0],
+    );
+    assert!(!published, "stale generation must not publish");
+    let state = index.0.lock();
+    assert!(state.scopes.is_empty());
+    assert!(state.cases.is_empty());
 }

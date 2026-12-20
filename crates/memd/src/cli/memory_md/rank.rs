@@ -485,6 +485,50 @@ pub(super) fn filter_startup_takeaways(takeaways: &mut Vec<Takeaway>) -> HashMap
     suppressed
 }
 
+pub(super) fn is_durable_startup_pinned(tags: &[String]) -> bool {
+    tags.iter().any(|tag| {
+        matches!(
+            tag.as_str(),
+            "retention:durable" | "pinned" | "always" | "global" | "machine"
+        ) || tag.starts_with("global:")
+            || tag.starts_with("machine:")
+    })
+}
+
+pub(super) fn has_recent_startup_signal(
+    takeaway: &Takeaway,
+    hit_stats: &HashMap<String, HitStats>,
+    outcome_priors: &HashMap<String, OutcomePrior>,
+) -> bool {
+    hit_stats.contains_key(&takeaway.chunk_id)
+        || outcome_priors
+            .get(&takeaway.chunk_id)
+            .is_some_and(|prior| prior.positive_weight > prior.negative_weight)
+}
+
+/// Remove unhit, non-durable takeaways older than `EXPIRE_STARTUP_AGE_MS` from
+/// the startup digest so months-old facts stop occupying session context. The
+/// underlying chunks stay intact and searchable via `memd search`.
+pub(super) fn suppress_stale_unused_takeaways(
+    takeaways: &mut Vec<Takeaway>,
+    hit_stats: &HashMap<String, HitStats>,
+    outcome_priors: &HashMap<String, OutcomePrior>,
+    now_ms: i64,
+) -> HashMap<String, String> {
+    let mut suppressed = HashMap::new();
+    for takeaway in takeaways.iter() {
+        if takeaway.timestamp_created > 0
+            && now_ms.saturating_sub(takeaway.timestamp_created) > EXPIRE_STARTUP_AGE_MS
+            && !has_recent_startup_signal(takeaway, hit_stats, outcome_priors)
+            && !is_durable_startup_pinned(&takeaway.tags)
+        {
+            suppressed.insert(takeaway.chunk_id.clone(), "stale_unused".to_string());
+        }
+    }
+    takeaways.retain(|takeaway| !suppressed.contains_key(&takeaway.chunk_id));
+    suppressed
+}
+
 /// One repo file's token set for the repo-novelty gate. `path` is
 /// relative to the project dir so suppression reasons stay readable.
 #[derive(Debug)]
@@ -1168,11 +1212,24 @@ pub(super) fn priority_breakdown(
         .filter_map(|tag| tag_counts.get(tag))
         .map(|count| count.saturating_sub(1).min(5) as f32)
         .sum::<f32>();
-    let library_bonus = if takeaway.tags.iter().any(|tag| {
-        tag == "task:role:highlight_library"
-            || tag == "task:role:project_brief"
-            || tag.starts_with("kind:consolidated")
-    }) {
+    let age_ms = if takeaway.timestamp_created > 0 {
+        now_ms.saturating_sub(takeaway.timestamp_created)
+    } else {
+        0
+    };
+    let stale_unhit = !has_recent_startup_signal(takeaway, hit_stats, outcome_priors)
+        && !is_durable_startup_pinned(&takeaway.tags)
+        && age_ms > STALE_CHUNK_AGE_MS;
+
+    // Consolidated/library summaries earn their bonus while fresh, recently
+    // used, or explicitly pinned durable; stale unused summaries lose it so
+    // newer project decisions can outrank them.
+    let library_bonus = if !stale_unhit
+        && takeaway.tags.iter().any(|tag| {
+            tag == "task:role:highlight_library"
+                || tag == "task:role:project_brief"
+                || tag.starts_with("kind:consolidated")
+        }) {
         15.0
     } else {
         0.0
@@ -1187,11 +1244,14 @@ pub(super) fn priority_breakdown(
         .get(&takeaway.chunk_id)
         .map(|prior| (prior.positive_weight - prior.negative_weight).clamp(0.0, 3.0) * 4.0)
         .unwrap_or(0.0);
-    let staleness_penalty = if !hit_stats.contains_key(&takeaway.chunk_id)
-        && takeaway.timestamp_created > 0
-        && now_ms.saturating_sub(takeaway.timestamp_created) > STALE_CHUNK_AGE_MS
-    {
-        -2.0
+    let staleness_penalty = if stale_unhit {
+        if age_ms > 90 * 86_400_000 {
+            -45.0
+        } else if age_ms > 60 * 86_400_000 {
+            -25.0
+        } else {
+            -10.0
+        }
     } else {
         0.0
     };
@@ -1308,7 +1368,6 @@ pub(super) fn is_machine_wide_startup_relevant(takeaway: &Takeaway) -> bool {
             tag == "global"
                 || tag == "always"
                 || tag == "machine"
-                || tag == "kind:consolidated"
                 || tag.starts_with("global:")
                 || tag.starts_with("machine:")
         })
@@ -1319,7 +1378,6 @@ pub(super) fn is_machine_wide_startup_relevant(takeaway: &Takeaway) -> bool {
     lowered.contains("machine-wide")
         || lowered.contains("all projects")
         || lowered.contains("global default")
-        || lowered.contains("always ")
 }
 
 pub(super) fn takeaway_category(takeaway: &Takeaway) -> TakeawayCategory {

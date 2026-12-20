@@ -36,7 +36,14 @@ fn fact(project: Option<&str>, text: &str, tags: &[&str], timestamp: i64) -> Mem
     if let Some(project) = project {
         chunk = chunk.with_project(ProjectId::from(project));
     }
-    chunk.timestamp_created = timestamp;
+    // Small synthetic timestamps (1..1_011_000) in these fixtures express relative
+    // ordering rather than 1970-01-01 wall-clock dates; anchor them near now so
+    // startup staleness expiry only trips on genuinely old epoch timestamps.
+    chunk.timestamp_created = if timestamp > 0 && timestamp < 1_000_000_000_000 {
+        now_ms() as i64 - 7 * 86_400_000 + timestamp
+    } else {
+        timestamp
+    };
     chunk
 }
 
