@@ -34,7 +34,10 @@ pub(super) fn calculate_precision(retrieved: &[String], relevant: &HashSet<Strin
 
 /// Standard BEIR nDCG@k using `2^rel - 1` gain with `log2(rank + 1)` discount.
 ///
-/// * `retrieved` — ordered doc IDs, index 0 = rank 1.
+/// * `retrieved` — ordered doc IDs, index 0 = rank 1. When chunked retrieval
+///   emits the same parent doc ID multiple times inside the top `k`, only the
+///   first occurrence earns gain (at its rank); later duplicates occupy their
+///   rank slots with zero gain so `nDCG@k` stays within `[0.0, 1.0]`.
 /// * `grades` — qrels: doc ID → graded relevance (0 = irrelevant, 1+ = relevant).
 ///   Missing doc IDs are treated as grade 0.
 /// * `k` — cutoff rank (only the first `k` retrieved positions contribute to DCG;
@@ -48,11 +51,15 @@ pub(super) fn calculate_ndcg(retrieved: &[String], grades: &HashMap<String, u8>,
         return 0.0;
     }
 
+    let mut seen: HashSet<&str> = HashSet::with_capacity(k.min(retrieved.len()));
     let dcg: f64 = retrieved
         .iter()
         .take(k)
         .enumerate()
         .map(|(index, doc_id)| {
+            if !seen.insert(doc_id.as_str()) {
+                return 0.0;
+            }
             let grade = grades.get(doc_id).copied().unwrap_or(0) as f64;
             if grade == 0.0 {
                 0.0
@@ -501,6 +508,27 @@ mod tests {
             let g = grades(&[("a", 1)]);
             // k=100 but only one retrieved → DCG=1, iDCG=1 (only one relevant) → 1.0
             assert!((calculate_ndcg(&retrieved, &g, 100) - 1.0).abs() < 1e-12);
+        }
+
+        #[test]
+        fn duplicate_only_relevant_doc_never_exceeds_one() {
+            let retrieved = vec!["a".to_string(), "a".to_string(), "a".to_string()];
+            let g = grades(&[("a", 1)]);
+            let got = calculate_ndcg(&retrieved, &g, 10);
+            assert!((got - 1.0).abs() < 1e-12, "got {got}");
+        }
+
+        #[test]
+        fn duplicate_relevant_doc_credits_first_rank_without_promoting_later_ranks() {
+            // retrieved = [a, a, b]; duplicate `a` at rank 2 gets 0 gain and still
+            // occupies rank 2, so `b` is discounted at rank 3 (log2(4) = 2.0).
+            // DCG@3  = 1/log2(2) + 0 + 1/log2(4) = 1.5
+            // iDCG@3 = 1/log2(2) + 1/log2(3)     = 1.6309297535714574
+            // nDCG@3 = 1.5 / 1.6309297535714574  = 0.9197207891481876
+            let retrieved = vec!["a".to_string(), "a".to_string(), "b".to_string()];
+            let g = grades(&[("a", 1), ("b", 1)]);
+            let got = calculate_ndcg(&retrieved, &g, 3);
+            assert!((got - 0.919_720_789_148_187_6).abs() < 1e-12, "got {got}");
         }
     }
 }

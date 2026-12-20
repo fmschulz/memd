@@ -35,7 +35,7 @@ Current mirror coverage:
 - `MRR`
 - `Precision@10`
 - `latency_ms`
-- `nDCG@{1, 5, 10, 100}` (BEIR standard, `2^rel - 1` gain with `log2(rank + 1)` discount)
+- `nDCG@{1, 5, 10, 100}` (BEIR standard, `2^rel - 1` gain with `log2(rank + 1)` discount; each parent document earns gain at most once at its first-occurring rank in the top-`k` chunk list so multi-chunk documents cannot exceed `1.0`)
 
 Aggregate reports include bootstrap confidence intervals for recall / MRR / precision / latency. `nDCG@k` is reported as a mean per cutoff via `ndcg_at_k` (BTreeMap for deterministic JSON output); per-query nDCG values live on `query_metrics[].ndcg_at_k` so the regression gate can pair across baseline / candidate reports.
 
