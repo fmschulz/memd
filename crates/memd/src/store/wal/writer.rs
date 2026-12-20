@@ -258,13 +258,23 @@ mod tests {
             .unwrap()
             .read_all_records()
             .unwrap();
-        assert_eq!(records.len(), 9);
-        assert_eq!(records[0].record_type, WalRecordType::Add);
-        assert_eq!(records[1].record_type, WalRecordType::Delete);
-        assert_eq!(records[2].record_type, WalRecordType::Checkpoint);
-        assert_eq!(records[3].record_type, WalRecordType::TaskArtifact);
-        assert_eq!(records[3].chunk_id, "artifact-1");
-        assert_eq!(records[7].chunk_id, "ba1");
-        assert_eq!(records[8].chunk_id, "ba2");
+        let actual: Vec<(WalRecordType, &str, &[u8])> = records
+            .iter()
+            .map(|r| (r.record_type, r.chunk_id.as_str(), r.payload.as_slice()))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (WalRecordType::Add, "c_add", b"p".as_slice()),
+                (WalRecordType::Delete, "c_del", b"".as_slice()),
+                (WalRecordType::Checkpoint, "", b"".as_slice()),
+                (WalRecordType::TaskArtifact, "artifact-1", b"art".as_slice()),
+                (WalRecordType::Add, "b1", b"a".as_slice()),
+                (WalRecordType::Delete, "b2", b"".as_slice()),
+                (WalRecordType::Checkpoint, "", b"".as_slice()),
+                (WalRecordType::Add, "ba1", b"p1".as_slice()),
+                (WalRecordType::Add, "ba2", b"p2".as_slice()),
+            ]
+        );
     }
 }

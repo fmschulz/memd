@@ -128,6 +128,38 @@ impl LoadedReport {
             Self::CrossCorpus(r) => &r.system_variant,
         }
     }
+
+    fn ndcg_scoring_mode(&self) -> Option<&str> {
+        match self {
+            Self::Single(r) => r.ndcg_scoring_mode.as_deref(),
+            Self::CrossCorpus(r) => r.ndcg_scoring_mode.as_deref(),
+        }
+    }
+
+    fn validate_ndcg_bounds(&self, label: &str) -> Result<(), String> {
+        let check = |metrics: &[QueryMetrics]| -> Result<(), String> {
+            for q in metrics {
+                for (&k, &value) in &q.ndcg_at_k {
+                    if !value.is_finite() || !(0.0..=1.0 + 1e-9).contains(&value) {
+                        return Err(format!(
+                            "{label} contains out-of-range ndcg@{k}={value:.6} for query '{}'; regenerate with single-credit nDCG scorer",
+                            q.query_id
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+        match self {
+            Self::Single(r) => check(&r.query_metrics),
+            Self::CrossCorpus(r) => {
+                for ds in &r.datasets {
+                    check(&ds.query_metrics)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 pub fn run_regression_gate(config: RegressionConfig) -> Vec<TestResult> {
@@ -182,6 +214,30 @@ pub fn run_regression_gate(config: RegressionConfig) -> Vec<TestResult> {
             ),
         ));
         return results;
+    }
+
+    let evaluates_ndcg = metrics_to_eval
+        .iter()
+        .any(|m| matches!(m, SingleMetric::NdcgAt(_)));
+    if evaluates_ndcg {
+        if baseline.ndcg_scoring_mode() != candidate.ndcg_scoring_mode() {
+            results.push(TestResult::fail(
+                "P6_regression_align_reports",
+                &format!(
+                    "ndcg_scoring_mode mismatch: baseline={:?} candidate={:?}; regenerate reports with the same nDCG scorer",
+                    baseline.ndcg_scoring_mode(),
+                    candidate.ndcg_scoring_mode()
+                ),
+            ));
+            return results;
+        }
+        if let Err(err) = baseline
+            .validate_ndcg_bounds("baseline")
+            .and_then(|()| candidate.validate_ndcg_bounds("candidate"))
+        {
+            results.push(TestResult::fail("P6_regression_align_reports", &err));
+            return results;
+        }
     }
 
     let pairs = match build_paired_queries(&baseline, &candidate) {
@@ -441,6 +497,9 @@ mod tests {
             dataset_description: "dummy".to_string(),
             dataset_version: "v1".to_string(),
             system_variant: system_variant.to_string(),
+            ndcg_scoring_mode: Some(
+                super::super::types::NDCG_SCORING_MODE_SINGLE_CREDIT.to_string(),
+            ),
             embedding_model: "all-minilm".to_string(),
             bootstrap_iterations: 100,
             seed: 42,
@@ -602,6 +661,9 @@ mod tests {
             generated_unix_seconds: 0,
             embedding_model: "all-minilm".to_string(),
             system_variant: "hybrid-feature".to_string(),
+            ndcg_scoring_mode: Some(
+                super::super::types::NDCG_SCORING_MODE_SINGLE_CREDIT.to_string(),
+            ),
             bootstrap_iterations: 100,
             seed: 42,
             max_queries: None,
@@ -647,5 +709,53 @@ mod tests {
         // two normalization paths (not just one).
         assert!(failure.message.contains("BenchmarkReport"));
         assert!(failure.message.contains("CrossCorpusReport"));
+    }
+
+    #[test]
+    fn regression_gate_rejects_mixed_ndcg_scorer_and_out_of_range_ndcg() {
+        let dir = tempfile::tempdir().unwrap();
+        let b_path = dir.path().join("base.json");
+        let c_path = dir.path().join("cand.json");
+
+        // 1) Mixed ndcg_scoring_mode (legacy None vs single_credit_per_doc) must fail.
+        let mut legacy = dummy_report("ds.json", "hybrid-feature");
+        legacy.ndcg_scoring_mode = None;
+        legacy.query_metrics = vec![ndcg_metric("q1", 1.0, 0.9)];
+        let mut current = dummy_report("ds.json", "hybrid-feature");
+        current.query_metrics = vec![ndcg_metric("q1", 1.0, 0.9)];
+        fs::write(&b_path, serde_json::to_string(&legacy).unwrap()).unwrap();
+        fs::write(&c_path, serde_json::to_string(&current).unwrap()).unwrap();
+        let res = run_regression_gate(RegressionConfig {
+            baseline_report: b_path.clone(),
+            candidate_report: c_path.clone(),
+            alpha: 0.05,
+            min_effect_size: 0.05,
+            report_json: None,
+            metric: "ndcg_at_10".to_string(),
+        });
+        let fail = res
+            .iter()
+            .find(|r| r.name == "P6_regression_align_reports" && !r.passed)
+            .expect("expected align_reports failure for mixed ndcg_scoring_mode");
+        assert!(fail.message.contains("ndcg_scoring_mode mismatch"));
+
+        // 2) Matching scorer mode with out-of-range nDCG > 1.0 must fail.
+        let mut bad = dummy_report("ds.json", "hybrid-feature");
+        bad.query_metrics = vec![ndcg_metric("q1", 1.0, 1.356)];
+        fs::write(&b_path, serde_json::to_string(&bad).unwrap()).unwrap();
+        fs::write(&c_path, serde_json::to_string(&current).unwrap()).unwrap();
+        let res = run_regression_gate(RegressionConfig {
+            baseline_report: b_path,
+            candidate_report: c_path,
+            alpha: 0.05,
+            min_effect_size: 0.05,
+            report_json: None,
+            metric: "ndcg_at_10".to_string(),
+        });
+        let fail = res
+            .iter()
+            .find(|r| r.name == "P6_regression_align_reports" && !r.passed)
+            .expect("expected align_reports failure for out-of-range ndcg");
+        assert!(fail.message.contains("out-of-range ndcg@10"));
     }
 }

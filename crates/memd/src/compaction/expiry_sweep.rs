@@ -89,13 +89,7 @@ impl ExpirySweep {
 
 #[cfg(test)]
 mod tests {
-    // Unit-level race-guard coverage lives alongside the SQLite
-    // MetadataStore override (`mark_expired_if_final`). The end-to-end
-    // sweep contract is covered in crates/memd/tests/expiry_and_history.rs:
-    //   - expiry_sweep_marks_rows_expired (happy path, status flip)
-    //   - expiry_sweep_is_idempotent_across_consecutive_runs
-    //   - expiry_sweep_is_safe_against_concurrent_status_change (race guard)
-    //
+    // End-to-end expiry sweep coverage lives in crates/memd/tests/storage_lifecycle.rs.
     #[test]
     fn sweep_struct_is_default_constructable() {
         let _ = super::ExpirySweep::new();

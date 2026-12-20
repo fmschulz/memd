@@ -123,6 +123,8 @@ struct IndexState {
     cases: HashMap<Problem, Arc<CurrentCase>>,
 }
 
+const LESSON_INDEX_MAX_CASES: usize = 8192;
+
 impl LessonIndex {
     pub(crate) fn invalidate(&self) {
         let mut state = self.0.lock();
@@ -153,7 +155,6 @@ impl LessonIndex {
         mut missing: Vec<usize>,
     ) -> bool {
         const MAX_SCOPES: usize = 16;
-        const MAX_CASES: usize = 8192;
         let mut state = self.0.lock();
         if state.generation != generation {
             return false;
@@ -161,7 +162,7 @@ impl LessonIndex {
         if state.scopes.len() >= MAX_SCOPES && !state.scopes.contains_key(&scope) {
             state.scopes.clear();
         }
-        if state.cases.len() + missing.len() > MAX_CASES {
+        if state.cases.len() + missing.len() > LESSON_INDEX_MAX_CASES {
             state.cases.clear();
             missing = (0..ids.len()).collect();
         }
@@ -183,9 +184,20 @@ struct CurrentCase {
 
 struct Current {
     artifact: TaskArtifact,
-    lesson: ConditionalLesson,
     symptoms: HashSet<String>,
     guidance: HashSet<String>,
+}
+
+impl Current {
+    fn lesson(&self) -> &ConditionalLesson {
+        lesson_from_event(
+            self.artifact
+                .experience
+                .as_ref()
+                .expect("validated current lesson head must carry an experience event"),
+        )
+        .expect("validated current lesson head must contain lesson data")
+    }
 }
 
 impl CurrentCase {
@@ -203,18 +215,22 @@ impl CurrentCase {
             {
                 continue;
             }
-            let lesson = lesson_from_event(required_event(&artifact)?)
-                .expect("current lesson head must contain lesson data")
-                .clone();
+            let (symptoms, guidance) = {
+                let lesson = lesson_from_event(required_event(&artifact)?)
+                    .expect("current lesson head must contain lesson data");
+                (
+                    lesson
+                        .symptom_terms
+                        .iter()
+                        .flat_map(|term| lexical_tokens(term))
+                        .collect(),
+                    lexical_tokens(&lesson.guidance),
+                )
+            };
             heads.push(Current {
-                symptoms: lesson
-                    .symptom_terms
-                    .iter()
-                    .flat_map(|term| lexical_tokens(term))
-                    .collect(),
-                guidance: lexical_tokens(&lesson.guidance),
-                lesson,
                 artifact,
+                symptoms,
+                guidance,
             });
         }
         Ok(Self {
@@ -233,7 +249,6 @@ async fn current_cases<S: Store + ?Sized>(
 ) -> Result<Vec<Arc<CurrentCase>>> {
     // These bounds limit retained state only. Larger queries still resolve
     // every problem and keep every conflict until ranking is complete.
-    const MAX_CASES: usize = 8192;
     let index = store.lesson_index();
     let scope = (
         query.tenant_id.clone(),
@@ -280,7 +295,7 @@ async fn current_cases<S: Store + ?Sized>(
         .collect::<Option<_>>()
         .ok_or_else(|| validation("store returned an incomplete case batch"))?;
     if let Some(index) =
-        index.filter(|_| ids.len() <= MAX_CASES && (scope_miss || !missing.is_empty()))
+        index.filter(|_| ids.len() <= LESSON_INDEX_MAX_CASES && (scope_miss || !missing.is_empty()))
     {
         index.publish(generation, scope, ids, &cases, missing);
     }
@@ -290,7 +305,6 @@ async fn current_cases<S: Store + ?Sized>(
 /// A match and the sort keys that are not part of the output.
 struct Ranked {
     item: ApplicableLesson,
-    conflicts_with: Vec<String>,
     on_preferred_machine: bool,
 }
 
@@ -330,7 +344,7 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
     for case in &cases {
         for entry in &case.heads {
             let artifact = &entry.artifact;
-            let lesson = &entry.lesson;
+            let lesson = entry.lesson();
             if !scope_matches(artifact, lesson, &query) {
                 continue;
             }
@@ -354,7 +368,6 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
             };
             matches.push(Ranked {
                 on_preferred_machine: on_machine(lesson, query.prefer_machine.as_deref()),
-                conflicts_with: lesson.conflicts_with.clone(),
                 item: ApplicableLesson {
                     artifact: artifact.clone(),
                     lexical_score,
@@ -400,7 +413,10 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
     let mut explicit_conflicts = BTreeSet::new();
     for ranked in &matches {
         let artifact = &ranked.item.artifact;
-        for conflict_id in &ranked.conflicts_with {
+        let Some(lesson) = artifact.experience.as_ref().and_then(lesson_from_event) else {
+            continue;
+        };
+        for conflict_id in &lesson.conflicts_with {
             if matched_ids.contains(conflict_id.as_str()) {
                 explicit_conflicts.insert(artifact.artifact_id.clone());
                 explicit_conflicts.insert(conflict_id.clone());

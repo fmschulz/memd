@@ -284,12 +284,30 @@ pub async fn recent_host_lessons_at<S: Store + ?Sized>(
             }
         }
     }
-    let mut candidates = found.into_values().collect::<Vec<_>>();
+    let observed_ms =
+        |artifact: &TaskArtifact| event_time(artifact).min(artifact.timestamp_created);
+    let mut candidates = found
+        .into_values()
+        .filter(|artifact| {
+            let Some(now) = now_ms else {
+                return true;
+            };
+            let obs = observed_ms(artifact);
+            obs <= 0 || now.saturating_sub(obs) <= HOST_LESSON_MAX_AGE_MS
+        })
+        .collect::<Vec<_>>();
     candidates.sort_by(|left, right| {
-        right
-            .timestamp_created
-            .cmp(&left.timestamp_created)
-            .then_with(|| right.artifact_id.cmp(&left.artifact_id))
+        if now_ms.is_some() {
+            observed_ms(right)
+                .cmp(&observed_ms(left))
+                .then_with(|| right.timestamp_created.cmp(&left.timestamp_created))
+                .then_with(|| right.artifact_id.cmp(&left.artifact_id))
+        } else {
+            right
+                .timestamp_created
+                .cmp(&left.timestamp_created)
+                .then_with(|| right.artifact_id.cmp(&left.artifact_id))
+        }
     });
     candidates.truncate(HOST_LESSON_WINDOW);
 
@@ -324,14 +342,9 @@ pub async fn recent_host_lessons_at<S: Store + ?Sized>(
         }
         // Use the earlier of event time and store creation time so old imported
         // lessons do not masquerade as newly observed host gotchas.
-        let observed_ms = event_time(&artifact).min(artifact.timestamp_created);
-        if let Some(now) = now_ms {
-            if observed_ms > 0 && now.saturating_sub(observed_ms) > HOST_LESSON_MAX_AGE_MS {
-                continue;
-            }
-        }
+        let obs = observed_ms(&artifact);
         lessons.push((
-            observed_ms,
+            obs,
             HostLesson {
                 problem_id: lesson.problem_id.clone(),
                 lesson_id: artifact.artifact_id.clone(),
@@ -371,7 +384,15 @@ pub async fn recent_host_lessons_at<S: Store + ?Sized>(
                     |lesson: &HostLesson| lesson.lesson.evidence == LessonEvidence::Executed;
                 executed(right).cmp(&executed(left))
             })
-            .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+            .then_with(|| {
+                if now_ms.is_some() {
+                    right_obs
+                        .cmp(left_obs)
+                        .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+                } else {
+                    right.created_at_ms.cmp(&left.created_at_ms)
+                }
+            })
             .then_with(|| right.lesson_id.cmp(&left.lesson_id))
     });
     lessons.truncate(limit);

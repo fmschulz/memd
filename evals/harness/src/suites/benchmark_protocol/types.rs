@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 /// ascending; the maximum controls how many hits the retriever must return.
 pub(super) const NDCG_K_VALUES: &[usize] = &[1, 5, 10, 100];
 
+/// Identifier for single-credit parent-document nDCG scoring (each parent doc
+/// earns gain at most once at its earliest rank).
+pub(super) const NDCG_SCORING_MODE_SINGLE_CREDIT: &str = "single_credit_per_doc";
+
 #[derive(Debug, Clone)]
 pub struct BenchmarkConfig {
     pub dataset_paths: Vec<PathBuf>,
@@ -110,6 +114,8 @@ pub(super) struct BenchmarkReport {
     pub(super) dataset_version: String,
     #[serde(default = "default_system_variant")]
     pub(super) system_variant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ndcg_scoring_mode: Option<String>,
     pub(super) embedding_model: String,
     pub(super) bootstrap_iterations: usize,
     pub(super) seed: u64,
@@ -147,6 +153,8 @@ pub(super) struct CrossCorpusReport {
     pub(super) generated_unix_seconds: u64,
     pub(super) embedding_model: String,
     pub(super) system_variant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ndcg_scoring_mode: Option<String>,
     pub(super) bootstrap_iterations: usize,
     pub(super) seed: u64,
     pub(super) max_queries: Option<usize>,

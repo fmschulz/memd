@@ -2241,8 +2241,7 @@ mod reuse {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].problem_id, helped.problem_id);
 
-        // Wall-clock freshness: a 100-day-old host lesson leaves startup Host Gotchas,
-        // and a 65-day-old lesson loses its helped boost against a fresh lesson.
+        // Wall-clock freshness: a 100-day-old host lesson leaves startup Host Gotchas.
         let now = found[0].created_at_ms + 100 * 86_400_000;
         let expired = recent_host_lessons_at(&store, &tenant(), "dori", &[], 10, Some(now))
             .await
@@ -2251,6 +2250,103 @@ mod reuse {
             expired.is_empty(),
             "host lessons older than 90d should expire from startup digest"
         );
+    }
+
+    #[tokio::test]
+    async fn host_lessons_filter_expired_imports_before_window_and_enforce_decay_boundaries() {
+        const DAY_MS: i64 = 86_400_000;
+        let store = MemoryStore::new();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 60_000;
+        let host_case = |name: &str, machine: &str| {
+            case_json(
+                &format!("{name} problem"),
+                &[name],
+                &format!("{name} fix."),
+                json!({"machine": machine}),
+            )
+        };
+
+        // 1) A fresh 1-day-old lesson must NOT be crowded out of the 50-item window
+        // by 51 later-imported lessons whose observed event_time is 120 days old.
+        let fresh_ts = now_ms - DAY_MS;
+        let fresh = note(
+            &store,
+            "proj_fresh",
+            fresh_ts,
+            host_case("fresh", "dori"),
+            Some("EXP-FRESH"),
+        )
+        .await;
+        for i in 0..51 {
+            // Imported recently (timestamp_created = now), but observed 120d ago.
+            let old_obs = now_ms - 120 * DAY_MS - i;
+            note(
+                &store,
+                "proj_import",
+                old_obs,
+                host_case(&format!("stale_{i}"), "dori"),
+                None,
+            )
+            .await;
+        }
+        let timed = recent_host_lessons_at(&store, &tenant(), "dori", &[], 10, Some(now_ms))
+            .await
+            .unwrap();
+        assert_eq!(
+            timed.len(),
+            1,
+            "expired imports must not evict fresh lesson"
+        );
+        assert_eq!(timed[0].problem_id, fresh.problem_id);
+
+        // 2) Exact 30d / 60d / 90d decay and cutoff boundaries on a clean store.
+        let bstore = MemoryStore::new();
+        let add_with_helped = |age_days: i64, helped_n: usize, tag: &'static str| {
+            let bstore = &bstore;
+            async move {
+                let ts = now_ms - age_days * DAY_MS;
+                let saved = note(bstore, "proj_b", ts, host_case(tag, "dori"), None).await;
+                for _ in 0..helped_n {
+                    outcome(bstore, "proj_b", &saved.problem_id, "helped").await;
+                }
+                saved
+            }
+        };
+        // <=30d keeps full helped (2), 31..=60d halves helped (4 -> 2; 6 -> 3),
+        // 61..=90d zeroes helped (10 -> 0), >90d expires completely.
+        let at_30d = add_with_helped(30, 3, "30d").await; // effective = 3
+        let at_31d = add_with_helped(31, 4, "31d").await; // effective = 4 / 2 = 2
+        let at_60d = add_with_helped(60, 4, "60d").await; // effective = 4 / 2 = 2 (older than 31d)
+        let at_61d = add_with_helped(61, 10, "61d").await; // effective = 0
+        let at_90d = add_with_helped(90, 10, "90d").await; // effective = 0 (kept at exact 90d)
+        let at_91d = add_with_helped(91, 20, "91d").await; // expired (>90d)
+
+        let ranked = recent_host_lessons_at(&bstore, &tenant(), "dori", &[], 10, Some(now_ms))
+            .await
+            .unwrap();
+        let ids: Vec<&str> = ranked.iter().map(|h| h.problem_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                at_30d.problem_id.as_str(),
+                at_31d.problem_id.as_str(),
+                at_60d.problem_id.as_str(),
+                at_61d.problem_id.as_str(),
+                at_90d.problem_id.as_str(),
+            ]
+        );
+        assert!(!ids.contains(&at_91d.problem_id.as_str()));
+
+        // Untimed call preserves non-expiring raw-helped ranking (91d with 20 helped wins).
+        let untimed = recent_host_lessons(&bstore, &tenant(), "dori", &[], 10)
+            .await
+            .unwrap();
+        assert_eq!(untimed.len(), 6);
+        assert_eq!(untimed[0].problem_id, at_91d.problem_id);
     }
 
     #[tokio::test]

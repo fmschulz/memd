@@ -101,11 +101,7 @@ impl HistoryPromotion {
 
 #[cfg(test)]
 mod tests {
-    // End-to-end coverage for the promotion + overlay-clock contract
-    // lives in crates/memd/tests/expiry_and_history.rs:
-    //   - history_promotion_uses_lifecycle_updated_clock_not_created
-    //   - history_promotion_is_idempotent_across_consecutive_runs
-    //
+    // End-to-end history promotion coverage lives in crates/memd/tests/storage_lifecycle.rs.
     #[test]
     fn promotion_is_default_constructable_with_threshold() {
         let p = super::HistoryPromotion::new(30 * 86_400_000);
