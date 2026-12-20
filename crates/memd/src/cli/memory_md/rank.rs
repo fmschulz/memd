@@ -1363,7 +1363,7 @@ pub(super) fn is_machine_wide_startup_relevant(takeaway: &Takeaway) -> bool {
     if takeaway.project_id.is_none() {
         return true;
     }
-    if user_priority_at_least(&takeaway.tags, USER_PRESERVE_PRIORITY_THRESHOLD)
+    user_priority_at_least(&takeaway.tags, USER_PRESERVE_PRIORITY_THRESHOLD)
         && takeaway.tags.iter().any(|tag| {
             tag == "global"
                 || tag == "always"
@@ -1371,13 +1371,6 @@ pub(super) fn is_machine_wide_startup_relevant(takeaway: &Takeaway) -> bool {
                 || tag.starts_with("global:")
                 || tag.starts_with("machine:")
         })
-    {
-        return true;
-    }
-    let lowered = takeaway.text.to_ascii_lowercase();
-    lowered.contains("machine-wide")
-        || lowered.contains("all projects")
-        || lowered.contains("global default")
 }
 
 pub(super) fn takeaway_category(takeaway: &Takeaway) -> TakeawayCategory {
