@@ -135,99 +135,102 @@ pub fn compute_priority(chunk_type: ChunkType, text: &str, tags: &[String]) -> u
 mod tests {
     use super::*;
 
+    fn tags(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_string()).collect()
+    }
+
     #[test]
-    fn decision_chunk_with_kind_decision_gets_high_priority() {
-        let mut tags = vec!["kind:decision".to_string(), "task:T1".to_string()];
-        let stamped = stamp_auto_priority(
-            ChunkType::Decision,
-            "Use tenant-scoped cache keys.",
-            &mut tags,
+    fn stamps_high_signal_chunks_and_caps_at_max() {
+        for (kind, text, input_tags, min_expected, check_exact_max) in [
+            (
+                ChunkType::Decision,
+                "Use tenant-scoped cache keys.",
+                &["kind:decision", "task:T1"][..],
+                MAX_AUTO_PRIORITY,
+                true,
+            ),
+            (
+                ChunkType::Summary,
+                "Tenant-scoped cache keys are the canonical fix.",
+                &["kind:consolidated"][..],
+                MAX_AUTO_PRIORITY,
+                true,
+            ),
+            (
+                ChunkType::Research,
+                "The failure reproduced before the patch and passed after; validated: yes.",
+                &["kind:evidence", "supports:true"][..],
+                5,
+                false,
+            ),
+            (
+                ChunkType::Decision,
+                "root cause: fix: validated",
+                &[
+                    "kind:decision",
+                    "kind:evidence",
+                    "kind:finish",
+                    "validated:true",
+                ][..],
+                MAX_AUTO_PRIORITY,
+                true,
+            ),
+        ] {
+            let mut t = tags(input_tags);
+            let value = stamp_auto_priority(kind, text, &mut t).expect(text);
+            if check_exact_max {
+                assert_eq!(value, MAX_AUTO_PRIORITY, "{text}");
+            } else {
+                assert!(
+                    value >= min_expected,
+                    "expected >= {min_expected}, got {value}"
+                );
+            }
+            assert!(
+                t.iter().any(|tag| tag == &format!("priority:{value}")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_explicit_priority_or_importance_tags() {
+        let mut prio = tags(&["priority:5", "kind:decision"]);
+        assert_eq!(
+            stamp_auto_priority(
+                ChunkType::Decision,
+                "Use tenant-scoped cache keys.",
+                &mut prio
+            ),
+            None
         );
-        assert_eq!(stamped, Some(MAX_AUTO_PRIORITY));
-        assert!(tags
-            .iter()
-            .any(|t| t == &format!("priority:{MAX_AUTO_PRIORITY}")));
-    }
-
-    #[test]
-    fn explicit_user_priority_is_preserved() {
-        let mut tags = vec!["priority:5".to_string(), "kind:decision".to_string()];
-        let stamped = stamp_auto_priority(
-            ChunkType::Decision,
-            "Use tenant-scoped cache keys.",
-            &mut tags,
+        assert_eq!(
+            prio.iter().filter(|t| t.starts_with("priority:")).count(),
+            1
         );
-        assert_eq!(stamped, None);
-        assert!(tags.iter().filter(|t| t.starts_with("priority:")).count() == 1);
+
+        let mut imp = tags(&["importance:9"]);
+        assert_eq!(stamp_auto_priority(ChunkType::Doc, "any", &mut imp), None);
     }
 
     #[test]
-    fn explicit_importance_is_preserved() {
-        let mut tags = vec!["importance:9".to_string()];
-        let stamped = stamp_auto_priority(ChunkType::Doc, "any", &mut tags);
-        assert_eq!(stamped, None);
-    }
-
-    #[test]
-    fn low_signal_chunk_is_not_stamped() {
-        let mut tags = vec!["kind:progress".to_string()];
-        let stamped = stamp_auto_priority(ChunkType::Doc, "todo: investigate", &mut tags);
-        assert_eq!(stamped, None);
-        assert!(!tags.iter().any(|t| t.starts_with("priority:")));
-    }
-
-    #[test]
-    fn routine_summary_without_quality_signal_is_not_stamped() {
-        let mut tags = vec!["kind:progress".to_string()];
-        let stamped = stamp_auto_priority(
-            ChunkType::Summary,
-            "Read the relevant files and started planning the next change.",
-            &mut tags,
-        );
-        assert_eq!(stamped, None);
-        assert!(!tags.iter().any(|t| t.starts_with("priority:")));
-    }
-
-    #[test]
-    fn evidence_with_validation_text_gets_stamped() {
-        let mut tags = vec!["kind:evidence".to_string(), "supports:true".to_string()];
-        let stamped = stamp_auto_priority(
-            ChunkType::Research,
-            "The failure reproduced before the patch and passed after; validated: yes.",
-            &mut tags,
-        );
-        let value = stamped.expect("evidence with validation should stamp");
-        assert!(value >= 5, "expected >= 5, got {value}");
-    }
-
-    #[test]
-    fn superseded_chunk_is_never_stamped() {
-        let mut tags = vec!["kind:superseded".to_string(), "kind:decision".to_string()];
-        let stamped = stamp_auto_priority(ChunkType::Decision, "old text", &mut tags);
-        assert_eq!(stamped, None);
-    }
-
-    #[test]
-    fn consolidated_summary_gets_high_priority() {
-        let mut tags = vec!["kind:consolidated".to_string()];
-        let stamped = stamp_auto_priority(
-            ChunkType::Summary,
-            "Tenant-scoped cache keys are the canonical fix.",
-            &mut tags,
-        );
-        assert_eq!(stamped, Some(MAX_AUTO_PRIORITY));
-    }
-
-    #[test]
-    fn caps_at_max_auto_priority() {
-        let mut tags = vec![
-            "kind:decision".to_string(),
-            "kind:evidence".to_string(),
-            "kind:finish".to_string(),
-            "validated:true".to_string(),
-        ];
-        let stamped =
-            stamp_auto_priority(ChunkType::Decision, "root cause: fix: validated", &mut tags);
-        assert_eq!(stamped, Some(MAX_AUTO_PRIORITY));
+    fn skips_low_signal_routine_and_superseded_chunks() {
+        for (kind, text, case_tags) in [
+            (ChunkType::Doc, "todo: investigate", &["kind:progress"][..]),
+            (
+                ChunkType::Summary,
+                "Read the relevant files and started planning the next change.",
+                &["kind:progress"][..],
+            ),
+            (
+                ChunkType::Decision,
+                "old text",
+                &["kind:superseded", "kind:decision"][..],
+            ),
+        ] {
+            let mut t = tags(case_tags);
+            assert_eq!(stamp_auto_priority(kind, text, &mut t), None, "{text}");
+            assert!(!t.iter().any(|tag| tag.starts_with("priority:")), "{text}");
+        }
     }
 }

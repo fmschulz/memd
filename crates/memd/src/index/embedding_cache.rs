@@ -429,240 +429,8 @@ impl EmbeddingCache {
 mod tests {
     use super::*;
 
-    /// Bytes of the fixed header, as `read_header` documents them.
     const HEADER_LEN: usize = 24;
 
-    #[test]
-    fn test_new_cache() {
-        let cache = EmbeddingCache::new(384);
-        assert_eq!(cache.dimension(), 384);
-        assert_eq!(cache.len(), 0);
-        assert!(cache.is_empty());
-    }
-
-    #[test]
-    fn test_insert_and_get() {
-        let mut cache = EmbeddingCache::new(4);
-        let embedding = vec![1.0, 2.0, 3.0, 4.0];
-
-        cache.insert(0, &embedding).unwrap();
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.get(0).unwrap(), &embedding[..]);
-    }
-
-    #[test]
-    fn test_insert_sparse_ids() {
-        let mut cache = EmbeddingCache::new(4);
-        let emb1 = vec![1.0, 2.0, 3.0, 4.0];
-        let emb2 = vec![5.0, 6.0, 7.0, 8.0];
-
-        cache.insert(0, &emb1).unwrap();
-        cache.insert(5, &emb2).unwrap();
-
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.get(0).unwrap(), &emb1[..]);
-        assert_eq!(cache.get(5).unwrap(), &emb2[..]);
-        assert!(cache.get(1).is_none());
-        assert!(cache.get(3).is_none());
-    }
-
-    #[test]
-    fn test_insert_dimension_mismatch() {
-        let mut cache = EmbeddingCache::new(4);
-        let wrong_embedding = vec![1.0, 2.0, 3.0]; // Only 3 dimensions
-
-        let result = cache.insert(0, &wrong_embedding);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("dimension mismatch"));
-    }
-
-    #[test]
-    fn test_iter_valid() {
-        let mut cache = EmbeddingCache::new(4);
-        cache.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
-        cache.insert(2, &[5.0, 6.0, 7.0, 8.0]).unwrap();
-        cache.insert(5, &[9.0, 10.0, 11.0, 12.0]).unwrap();
-
-        let valid: Vec<_> = cache.iter_valid().collect();
-        assert_eq!(valid.len(), 3);
-        assert_eq!(valid[0].0, 0);
-        assert_eq!(valid[1].0, 2);
-        assert_eq!(valid[2].0, 5);
-    }
-
-    #[test]
-    fn test_validate_consistency() {
-        let mut cache = EmbeddingCache::new(384);
-        cache.insert(0, &vec![0.0; 384]).unwrap();
-        cache.insert(1, &vec![1.0; 384]).unwrap();
-
-        // Should pass with correct values
-        assert!(cache.validate_consistency(384, 2).is_ok());
-
-        // Should fail with wrong dimension
-        let result = cache.validate_consistency(256, 2);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("dimension mismatch"));
-
-        // Should fail with wrong count
-        let result = cache.validate_consistency(384, 5);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("count mismatch"));
-    }
-
-    #[test]
-    fn test_overwrite_existing() {
-        let mut cache = EmbeddingCache::new(4);
-        cache.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
-        assert_eq!(cache.len(), 1);
-
-        // Overwrite same ID
-        cache.insert(0, &[5.0, 6.0, 7.0, 8.0]).unwrap();
-        assert_eq!(cache.len(), 1); // Count should not increase
-        assert_eq!(cache.get(0).unwrap(), &[5.0, 6.0, 7.0, 8.0]);
-    }
-
-    #[test]
-    fn test_save_and_load() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let cache_path = temp_dir.path().join("test_cache.bin");
-
-        // Create and save cache
-        let mut cache = EmbeddingCache::new(4);
-        cache.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
-        cache.insert(2, &[5.0, 6.0, 7.0, 8.0]).unwrap();
-        cache.save_to(&cache_path).unwrap();
-
-        // Load and verify
-        let loaded = EmbeddingCache::load_from(&cache_path).unwrap();
-        assert_eq!(loaded.dimension(), 4);
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded.get(0).unwrap(), &[1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(loaded.get(2).unwrap(), &[5.0, 6.0, 7.0, 8.0]);
-        assert!(loaded.get(1).is_none());
-    }
-
-    #[test]
-    fn test_save_load_large_cache() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let cache_path = temp_dir.path().join("large_cache.bin");
-
-        // Create cache with 100 embeddings
-        let mut cache = EmbeddingCache::new(384);
-        for i in 0..100 {
-            let embedding: Vec<f32> = (0..384).map(|j| (i * 384 + j) as f32).collect();
-            cache.insert(i, &embedding).unwrap();
-        }
-
-        cache.save_to(&cache_path).unwrap();
-
-        // Load and verify
-        let loaded = EmbeddingCache::load_from(&cache_path).unwrap();
-        assert_eq!(loaded.dimension(), 384);
-        assert_eq!(loaded.len(), 100);
-
-        for i in 0..100 {
-            let expected: Vec<f32> = (0..384).map(|j| (i * 384 + j) as f32).collect();
-            assert_eq!(loaded.get(i).unwrap(), &expected[..]);
-        }
-    }
-
-    #[test]
-    fn test_load_corrupted_magic() {
-        use std::io::Write;
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let cache_path = temp_dir.path().join("corrupted.bin");
-
-        // Write invalid magic bytes
-        let mut file = File::create(&cache_path).unwrap();
-        file.write_all(b"WRONG").unwrap();
-        drop(file);
-
-        let result = EmbeddingCache::load_from(&cache_path);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("magic"));
-    }
-
-    #[test]
-    fn test_load_wrong_version() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let cache_path = temp_dir.path().join("wrong_version.bin");
-
-        // Create cache with fake version
-        let mut cache = EmbeddingCache::new(4);
-        cache.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
-        cache.save_to(&cache_path).unwrap();
-
-        // Modify version byte in file
-        let mut data = std::fs::read(&cache_path).unwrap();
-        data[4] = 99; // Change version from 1 to 99
-        std::fs::write(&cache_path, data).unwrap();
-
-        let result = EmbeddingCache::load_from(&cache_path);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("version"));
-    }
-
-    #[test]
-    fn test_load_corrupted_header_crc() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let cache_path = temp_dir.path().join("corrupted_header.bin");
-
-        let mut cache = EmbeddingCache::new(4);
-        cache.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
-        cache.save_to(&cache_path).unwrap();
-
-        // Corrupt header CRC
-        let mut data = std::fs::read(&cache_path).unwrap();
-        data[20] ^= 0xFF; // Flip bits in header CRC
-        std::fs::write(&cache_path, data).unwrap();
-
-        let result = EmbeddingCache::load_from(&cache_path);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("header CRC"));
-    }
-
-    #[test]
-    fn test_load_corrupted_data_crc() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let cache_path = temp_dir.path().join("corrupted_data.bin");
-
-        let mut cache = EmbeddingCache::new(4);
-        cache.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
-        cache.save_to(&cache_path).unwrap();
-
-        // Corrupt embedding data
-        let mut data = std::fs::read(&cache_path).unwrap();
-        let data_start = 24 + 1; // Header + valid flags
-        data[data_start] ^= 0xFF; // Flip bits in first embedding value
-        std::fs::write(&cache_path, data).unwrap();
-
-        let result = EmbeddingCache::load_from(&cache_path);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("data CRC"));
-    }
-
-    /// The bytes of a cache file as the format defines them: header and its
-    /// CRC, one valid byte per id, little-endian f32 values, and a CRC over
-    /// the flags and values.
     fn reference_bytes(cache: &EmbeddingCache) -> Vec<u8> {
         let mut header = Vec::new();
         header.extend_from_slice(MAGIC);
@@ -670,11 +438,7 @@ mod tests {
         header.extend_from_slice(&(cache.dimension as u32).to_le_bytes());
         header.extend_from_slice(&(cache.count as u32).to_le_bytes());
         header.extend_from_slice(&(cache.next_id() as u32).to_le_bytes());
-        let mut data: Vec<u8> = cache
-            .valid_ids
-            .iter()
-            .map(|&valid| u8::from(valid))
-            .collect();
+        let mut data: Vec<u8> = cache.valid_ids.iter().map(|&v| u8::from(v)).collect();
         for value in &cache.embeddings {
             data.extend_from_slice(&value.to_le_bytes());
         }
@@ -685,8 +449,6 @@ mod tests {
         bytes
     }
 
-    /// 300 ids of 384 floats is more than any IO buffer holds, with gaps and
-    /// invalidated slots among the valid ones.
     fn large_sparse_cache() -> EmbeddingCache {
         let mut cache = EmbeddingCache::new(384);
         for id in (0..300).filter(|id| id % 7 != 3) {
@@ -701,53 +463,6 @@ mod tests {
         cache
     }
 
-    #[test]
-    fn saved_bytes_match_the_format_and_load_back_exactly() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("embeddings.bin");
-        let cache = large_sparse_cache();
-        cache.save_to(&path).unwrap();
-
-        assert_eq!(std::fs::read(&path).unwrap(), reference_bytes(&cache));
-
-        let loaded = EmbeddingCache::load_from(&path).unwrap();
-        assert_eq!(loaded.len(), cache.len());
-        assert_eq!(loaded.next_id(), cache.next_id());
-        assert_eq!(loaded.valid_ids, cache.valid_ids);
-        assert_eq!(loaded.embeddings, cache.embeddings);
-    }
-
-    #[test]
-    fn empty_cache_round_trips() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("embeddings.bin");
-        let cache = EmbeddingCache::new(384);
-        cache.save_to(&path).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), reference_bytes(&cache));
-        let loaded = EmbeddingCache::load_from(&path).unwrap();
-        assert!(loaded.is_empty());
-        assert_eq!(loaded.dimension(), 384);
-    }
-
-    #[test]
-    fn load_rejects_a_truncated_or_corrupted_large_file() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("embeddings.bin");
-        large_sparse_cache().save_to(&path).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-
-        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
-        assert!(EmbeddingCache::load_from(&path).is_err());
-
-        let mut flipped = bytes.clone();
-        let late = flipped.len() - 1000;
-        flipped[late] ^= 0xFF;
-        std::fs::write(&path, flipped).unwrap();
-        let error = EmbeddingCache::load_from(&path).unwrap_err().to_string();
-        assert!(error.contains("data CRC"), "got {error}");
-    }
-
-    /// Counts the bytes taken from the inner reader.
     struct CountingReader<R> {
         inner: R,
         bytes_read: usize,
@@ -762,12 +477,157 @@ mod tests {
     }
 
     #[test]
+    fn in_memory_insert_sparse_overwrite_iter_and_dimension_validation() {
+        let empty = EmbeddingCache::new(384);
+        assert_eq!(empty.dimension(), 384);
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+
+        let mut cache = EmbeddingCache::new(4);
+        cache.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+        cache.insert(2, &[5.0, 6.0, 7.0, 8.0]).unwrap();
+        cache.insert(5, &[9.0, 10.0, 11.0, 12.0]).unwrap();
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(0).unwrap(), &[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(cache.get(5).unwrap(), &[9.0, 10.0, 11.0, 12.0]);
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(3).is_none());
+
+        let ids: Vec<usize> = cache.iter_valid().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![0, 2, 5]);
+
+        // Overwriting existing ID updates vector without changing count.
+        cache.insert(0, &[5.0, 6.0, 7.0, 8.0]).unwrap();
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(0).unwrap(), &[5.0, 6.0, 7.0, 8.0]);
+
+        // Wrong vector length fails with dimension mismatch.
+        let err = cache.insert(0, &[1.0, 2.0, 3.0]).unwrap_err().to_string();
+        assert!(err.contains("dimension mismatch"), "{err}");
+    }
+
+    #[test]
+    fn validate_consistency_checks_dimension_and_count() {
+        let mut cache = EmbeddingCache::new(384);
+        cache.insert(0, &vec![0.0; 384]).unwrap();
+        cache.insert(1, &vec![1.0; 384]).unwrap();
+
+        assert!(cache.validate_consistency(384, 2).is_ok());
+        assert!(cache
+            .validate_consistency(256, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("dimension mismatch"));
+        assert!(cache
+            .validate_consistency(384, 5)
+            .unwrap_err()
+            .to_string()
+            .contains("count mismatch"));
+    }
+
+    #[test]
+    fn save_and_load_empty_sparse_and_large_caches() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Empty cache round-trips and matches wire format.
+        let empty_path = dir.path().join("empty.bin");
+        let empty = EmbeddingCache::new(384);
+        empty.save_to(&empty_path).unwrap();
+        assert_eq!(std::fs::read(&empty_path).unwrap(), reference_bytes(&empty));
+        let loaded_empty = EmbeddingCache::load_from(&empty_path).unwrap();
+        assert!(loaded_empty.is_empty());
+        assert_eq!(loaded_empty.dimension(), 384);
+
+        // Small sparse cache.
+        let sparse_path = dir.path().join("sparse.bin");
+        let mut sparse = EmbeddingCache::new(4);
+        sparse.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+        sparse.insert(2, &[5.0, 6.0, 7.0, 8.0]).unwrap();
+        sparse.save_to(&sparse_path).unwrap();
+        let loaded_sparse = EmbeddingCache::load_from(&sparse_path).unwrap();
+        assert_eq!((loaded_sparse.dimension(), loaded_sparse.len()), (4, 2));
+        assert_eq!(loaded_sparse.get(0).unwrap(), &[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(loaded_sparse.get(2).unwrap(), &[5.0, 6.0, 7.0, 8.0]);
+        assert!(loaded_sparse.get(1).is_none());
+
+        // 100 x 384 dense cache.
+        let large_path = dir.path().join("large.bin");
+        let mut large = EmbeddingCache::new(384);
+        for i in 0..100 {
+            let emb: Vec<f32> = (0..384).map(|j| (i * 384 + j) as f32).collect();
+            large.insert(i, &emb).unwrap();
+        }
+        large.save_to(&large_path).unwrap();
+        let loaded_large = EmbeddingCache::load_from(&large_path).unwrap();
+        assert_eq!((loaded_large.dimension(), loaded_large.len()), (384, 100));
+        for i in 0..100 {
+            let expected: Vec<f32> = (0..384).map(|j| (i * 384 + j) as f32).collect();
+            assert_eq!(loaded_large.get(i).unwrap(), &expected[..]);
+        }
+    }
+
+    #[test]
+    fn saved_bytes_match_wire_format_and_load_back_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("embeddings.bin");
+        let cache = large_sparse_cache();
+        cache.save_to(&path).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), reference_bytes(&cache));
+        let loaded = EmbeddingCache::load_from(&path).unwrap();
+        assert_eq!(loaded.len(), cache.len());
+        assert_eq!(loaded.next_id(), cache.next_id());
+        assert_eq!(loaded.valid_ids, cache.valid_ids);
+        assert_eq!(loaded.embeddings, cache.embeddings);
+    }
+
+    #[test]
+    fn load_rejects_corrupted_header_data_and_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.bin");
+        let mut small = EmbeddingCache::new(4);
+        small.insert(0, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+        small.save_to(&path).unwrap();
+        let valid = std::fs::read(&path).unwrap();
+
+        // Corrupt magic, version, header CRC, and payload data CRC.
+        type Mutation<'a> = (&'a str, fn(&mut Vec<u8>), &'a str);
+        let mutations: &[Mutation<'_>] = &[
+            ("magic", |b| *b = b"WRONG".to_vec(), "magic"),
+            ("version", |b| b[4] = 99, "version"),
+            ("header_crc", |b| b[20] ^= 0xFF, "header CRC"),
+            ("data_crc", |b| b[HEADER_LEN + 1] ^= 0xFF, "data CRC"),
+        ];
+        for (label, mutate, needle) in mutations {
+            let mut bytes = valid.clone();
+            mutate(&mut bytes);
+            std::fs::write(&path, &bytes).unwrap();
+            let err = EmbeddingCache::load_from(&path).unwrap_err().to_string();
+            assert!(err.contains(needle), "{label}: got {err}");
+        }
+
+        // Large file: half truncation and late-byte corruption both fail.
+        let large_path = dir.path().join("large.bin");
+        large_sparse_cache().save_to(&large_path).unwrap();
+        let large_bytes = std::fs::read(&large_path).unwrap();
+
+        std::fs::write(&large_path, &large_bytes[..large_bytes.len() / 2]).unwrap();
+        assert!(EmbeddingCache::load_from(&large_path).is_err());
+
+        let mut flipped = large_bytes;
+        let late = flipped.len() - 1000;
+        flipped[late] ^= 0xFF;
+        std::fs::write(&large_path, &flipped).unwrap();
+        let err = EmbeddingCache::load_from(&large_path)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("data CRC"), "got {err}");
+    }
+
+    #[test]
     fn header_reader_takes_the_header_and_no_vector_data() {
         let bytes = reference_bytes(&large_sparse_cache());
-        assert!(
-            bytes.len() > 100 * HEADER_LEN,
-            "the body must dwarf the header"
-        );
+        assert!(bytes.len() > 100 * HEADER_LEN);
         let mut reader = CountingReader {
             inner: std::io::Cursor::new(bytes),
             bytes_read: 0,
@@ -778,14 +638,14 @@ mod tests {
     }
 
     #[test]
-    fn read_dimension_needs_only_a_valid_header() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("embeddings.bin");
+    fn read_dimension_succeeds_with_damaged_body_and_rejects_bad_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("embeddings.bin");
         large_sparse_cache().save_to(&path).unwrap();
         assert_eq!(EmbeddingCache::read_dimension(&path).unwrap(), 384);
         let bytes = std::fs::read(&path).unwrap();
 
-        // A body that fails the data CRC or ends early still has a valid header.
+        // Body corruption or body truncation fails load_from but still yields dimension.
         let mut corrupt = bytes.clone();
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xFF;
@@ -796,25 +656,17 @@ mod tests {
         std::fs::write(&path, &bytes[..HEADER_LEN + 5]).unwrap();
         assert!(EmbeddingCache::load_from(&path).is_err());
         assert_eq!(EmbeddingCache::read_dimension(&path).unwrap(), 384);
-    }
 
-    #[test]
-    fn read_dimension_rejects_a_bad_header() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join("embeddings.bin");
-        large_sparse_cache().save_to(&path).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-
+        // Header faults (magic, version, header CRC, truncated header, missing file) fail.
         for (offset, expected) in [(0, "magic"), (4, "version"), (8, "header CRC")] {
             let mut bad = bytes.clone();
             bad[offset] ^= 0xFF;
             std::fs::write(&path, &bad).unwrap();
-            let error = EmbeddingCache::read_dimension(&path)
+            let err = EmbeddingCache::read_dimension(&path)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains(expected), "{expected}: got {error}");
+            assert!(err.contains(expected), "{expected}: got {err}");
         }
-
         std::fs::write(&path, &bytes[..10]).unwrap();
         assert!(EmbeddingCache::read_dimension(&path).is_err());
         std::fs::remove_file(&path).unwrap();

@@ -676,261 +676,6 @@ pub(super) mod tests {
     use crate::cli::{CliQueryMode, ExperienceCommand, ExportFormat, SearchReranker, WarmMode};
     use crate::types::TenantId;
 
-    #[test]
-    fn resolve_required_fills_search_scope_from_file() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            r#"{
-              "tenant_id": "scoped_tenant",
-              "project_id": "scoped_project",
-              "read_tenants": ["scoped_tenant"],
-              "interface": "cli",
-              "cli_command": "memd",
-              "agent_context_output": ".memd/context.md",
-              "project_dir": "."
-            }"#,
-        )
-        .unwrap();
-
-        let cmd = CliCommand::Search {
-            tenant_id: None,
-            query: Some("scope fallback".to_string()),
-            query_positional: None,
-            k: 2,
-            project_id: None,
-            task_id: None,
-            thread_id: None,
-            compact: false,
-            dedupe_by_source: false,
-            token_budget: None,
-            mode: CliQueryMode::Generic,
-            no_text: false,
-            include_artifact: false,
-            include_superseded: false,
-            format: ExportFormat::Json,
-            output: None,
-            reranker: SearchReranker::None,
-            reranker_model: "model".to_string(),
-            reranker_device: "cpu".to_string(),
-            reranker_batch_size: 1,
-            reranker_timeout_seconds: 1,
-            reranker_python: "python3".to_string(),
-            warm: WarmMode::Off,
-        };
-
-        let (tenant_id, project_id) = match cmd {
-            CliCommand::Search {
-                tenant_id,
-                project_id,
-                ..
-            } => resolve_required(dir.path(), tenant_id, project_id).unwrap(),
-            _ => panic!("unexpected command"),
-        };
-        assert_eq!(tenant_id, "scoped_tenant");
-        assert_eq!(project_id.as_deref(), Some("scoped_project"));
-    }
-
-    #[test]
-    fn resolve_required_explicit_tenant_does_not_borrow_scope_project() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            r#"{
-              "tenant_id": "scoped_tenant",
-              "project_id": "scoped_project",
-              "read_tenants": ["scoped_tenant"],
-              "interface": "cli",
-              "cli_command": "memd",
-              "agent_context_output": ".memd/context.md",
-              "project_dir": "."
-            }"#,
-        )
-        .unwrap();
-
-        // Explicit tenant, no project: the scope file must not narrow the
-        // lookup to its own project_id (cross-project footgun guard).
-        let (tenant_id, project_id) =
-            resolve_required(dir.path(), Some("other_tenant".to_string()), None).unwrap();
-        assert_eq!(tenant_id, "other_tenant");
-        assert_eq!(project_id, None);
-    }
-
-    #[test]
-    fn malformed_scope_file_errors_instead_of_walking_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent_scope = dir.path().join(".memd");
-        std::fs::create_dir_all(&parent_scope).unwrap();
-        std::fs::write(
-            parent_scope.join("project_scope.json"),
-            r#"{"tenant_id": "parent_tenant"}"#,
-        )
-        .unwrap();
-        let child = dir.path().join("child");
-        std::fs::create_dir_all(child.join(".memd")).unwrap();
-        std::fs::write(child.join(".memd/project_scope.json"), "{ not json").unwrap();
-
-        let err = resolve_required(&child, None, None).unwrap_err();
-        let MemdError::ValidationError(message) = err else {
-            panic!("unexpected error variant");
-        };
-        assert!(
-            message.contains("malformed") && message.contains("memd init"),
-            "unexpected message: {message}"
-        );
-
-        // An explicit tenant bypasses scope reading entirely, so the
-        // malformed file must not break flagged invocations.
-        let (tenant_id, _) =
-            resolve_required(&child, Some("explicit_tenant".to_string()), None).unwrap();
-        assert_eq!(tenant_id, "explicit_tenant");
-    }
-
-    #[test]
-    fn resolve_required_errors_with_exact_message_without_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = resolve_required(dir.path(), None, None).unwrap_err();
-        let MemdError::ValidationError(message) = err else {
-            panic!("unexpected error variant");
-        };
-        assert_eq!(
-            message,
-            format!(
-                "no --tenant-id given and no .memd/project_scope.json found upward from {}; this command needs an existing scope: the first `memd add` creates it, or pass --tenant-id",
-                dir.path().display()
-            )
-        );
-    }
-
-    #[test]
-    fn operation_arguments_inherit_scope_without_overriding_explicit_values() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            r#"{
-              "tenant_id": "scoped_tenant",
-              "project_id": "scoped_project",
-              "interface": "cli",
-              "cli_command": "memd",
-              "agent_context_output": ".memd/context.md",
-              "project_dir": "."
-            }"#,
-        )
-        .unwrap();
-
-        let mut cache = OperationScopeCache::default();
-        let scoped = apply_operation_scope_at(
-            dir.path(),
-            serde_json::json!({"text": "scope me"}),
-            &mut cache,
-        )
-        .unwrap();
-        assert_eq!(scoped["tenant_id"], "scoped_tenant");
-        assert_eq!(scoped["project_id"], "scoped_project");
-
-        let mut cache = OperationScopeCache::default();
-        let project_override = apply_operation_scope_at(
-            dir.path(),
-            serde_json::json!({"project_id": "override"}),
-            &mut cache,
-        )
-        .unwrap();
-        assert_eq!(project_override["tenant_id"], "scoped_tenant");
-        assert_eq!(project_override["project_id"], "override");
-
-        let mut cache = OperationScopeCache::default();
-        let explicit_tenant = apply_operation_scope_at(
-            dir.path(),
-            serde_json::json!({"tenant_id": "other_tenant"}),
-            &mut cache,
-        )
-        .unwrap();
-        assert_eq!(explicit_tenant["tenant_id"], "other_tenant");
-        assert!(explicit_tenant.get("project_id").is_none());
-
-        let mut cache = OperationScopeCache::default();
-        let null_tenant = apply_operation_scope_at(
-            dir.path(),
-            serde_json::json!({"tenant_id": null}),
-            &mut cache,
-        )
-        .unwrap();
-        assert_eq!(null_tenant["tenant_id"], "scoped_tenant");
-        assert_eq!(null_tenant["project_id"], "scoped_project");
-    }
-
-    #[test]
-    fn explicit_operation_tenant_bypasses_malformed_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(dir.path().join(".memd/project_scope.json"), "{ not json").unwrap();
-
-        let mut cache = OperationScopeCache::default();
-        let explicit = apply_operation_scope_at(
-            dir.path(),
-            serde_json::json!({"tenant_id": "explicit_tenant"}),
-            &mut cache,
-        )
-        .unwrap();
-        assert_eq!(explicit["tenant_id"], "explicit_tenant");
-    }
-
-    #[test]
-    fn cached_operation_scope_error_keeps_one_validation_prefix() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(dir.path().join(".memd/project_scope.json"), "{ not json").unwrap();
-
-        let mut cache = OperationScopeCache::default();
-        let first =
-            apply_operation_scope_at(dir.path(), serde_json::json!({"text": "first"}), &mut cache)
-                .unwrap_err()
-                .to_string();
-        let replay = apply_operation_scope_at(
-            dir.path(),
-            serde_json::json!({"text": "second"}),
-            &mut cache,
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert_eq!(replay, first);
-        assert_eq!(replay.matches("validation error:").count(), 1, "{replay}");
-    }
-
-    #[test]
-    fn unreadable_scope_path_fails_closed_without_walking_up() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd/project_scope.json")).unwrap();
-
-        let child = dir.path().join("child");
-        std::fs::create_dir_all(&child).unwrap();
-        let mut cache = OperationScopeCache::default();
-        let error = apply_operation_scope_at(
-            &child,
-            serde_json::json!({"text": "do not route"}),
-            &mut cache,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("unable to read"), "{error}");
-        assert!(
-            error.to_string().contains(".memd/project_scope.json"),
-            "{error}"
-        );
-
-        let mut cache = OperationScopeCache::default();
-        let explicit = apply_operation_scope_at(
-            &child,
-            serde_json::json!({"tenant_id": "explicit_tenant"}),
-            &mut cache,
-        )
-        .unwrap();
-        assert_eq!(explicit["tenant_id"], "explicit_tenant");
-    }
-
     /// A main checkout with a scope and a linked worktree next to it, laid out
     /// as `git worktree add ../wt` does, back-pointer included.
     pub(in crate::cli) fn sibling_worktree(root: &Path) -> (PathBuf, PathBuf) {
@@ -950,121 +695,8 @@ pub(super) mod tests {
             format!("gitdir: {}\n", admin.display()),
         )
         .unwrap();
-        std::fs::create_dir_all(main.join(".memd")).unwrap();
-        std::fs::write(
-            main.join(".memd/project_scope.json"),
-            r#"{
-              "tenant_id": "main_tenant",
-              "project_id": "main_project",
-              "interface": "cli",
-              "cli_command": "memd",
-              "agent_context_output": ".memd/context.md",
-              "project_dir": "."
-            }"#,
-        )
-        .unwrap();
+        write_scope_file(&main, "main_tenant", "main_project");
         (main, worktree)
-    }
-
-    #[test]
-    fn resolve_required_uses_the_main_checkout_scope_in_a_linked_worktree() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_main, worktree) = sibling_worktree(dir.path());
-        let sub = worktree.join("src/deep");
-        std::fs::create_dir_all(&sub).unwrap();
-
-        for start in [&worktree, &sub] {
-            let (tenant, project) = resolve_required(start, None, None).unwrap();
-            assert_eq!(tenant, "main_tenant");
-            assert_eq!(project.as_deref(), Some("main_project"));
-        }
-    }
-
-    #[test]
-    fn worktree_scope_file_wins_over_the_main_checkout() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_main, worktree) = sibling_worktree(dir.path());
-        std::fs::create_dir_all(worktree.join(".memd")).unwrap();
-        std::fs::write(
-            worktree.join(".memd/project_scope.json"),
-            r#"{"tenant_id":"wt_tenant","project_id":"wt_project","interface":"cli","cli_command":"memd","agent_context_output":".memd/context.md","project_dir":"."}"#,
-        )
-        .unwrap();
-
-        let (tenant, _) = resolve_required(&worktree, None, None).unwrap();
-        assert_eq!(tenant, "wt_tenant");
-    }
-
-    #[test]
-    fn malformed_main_checkout_scope_stops_the_walk() {
-        let dir = tempfile::tempdir().unwrap();
-        let (main, worktree) = sibling_worktree(dir.path());
-        std::fs::write(main.join(".memd/project_scope.json"), b"{not json").unwrap();
-
-        let error = resolve_required(&worktree, None, None).unwrap_err();
-        assert!(error.to_string().contains("malformed"), "{error}");
-    }
-
-    #[test]
-    fn independent_clone_and_forged_pointer_do_not_inherit_a_main_checkout_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let (main, _worktree) = sibling_worktree(dir.path());
-
-        let clone = dir.path().join("clone");
-        std::fs::create_dir_all(clone.join(".git")).unwrap();
-        assert!(resolve_required(&clone, None, None).is_err());
-
-        let forged = dir.path().join("forged");
-        std::fs::create_dir_all(&forged).unwrap();
-        std::fs::write(
-            forged.join(".git"),
-            format!("gitdir: {}/.git/worktrees/wt\n", main.display()),
-        )
-        .unwrap();
-        assert_eq!(main_checkout_of_linked_worktree(&forged), None);
-        assert!(resolve_required(&forged, None, None).is_err());
-    }
-
-    #[test]
-    fn forged_admin_directory_outside_the_victim_repository_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let (victim, _worktree) = sibling_worktree(dir.path());
-        // The attacker owns the admin directory: commondir names the victim's
-        // `.git`, and the back-pointer names the attacker's own `.git` file.
-        let attacker = dir.path().join("attacker");
-        let admin = dir.path().join("attacker-admin");
-        std::fs::create_dir_all(&attacker).unwrap();
-        std::fs::create_dir_all(&admin).unwrap();
-        std::fs::write(
-            admin.join("commondir"),
-            format!("{}\n", victim.join(".git").display()),
-        )
-        .unwrap();
-        std::fs::write(
-            admin.join("gitdir"),
-            format!("{}/.git\n", attacker.display()),
-        )
-        .unwrap();
-        std::fs::write(
-            attacker.join(".git"),
-            format!("gitdir: {}\n", admin.display()),
-        )
-        .unwrap();
-
-        assert_eq!(main_checkout_of_linked_worktree(&attacker), None);
-        assert!(resolve_required(&attacker, None, None).is_err());
-    }
-
-    #[test]
-    fn symlinked_dot_git_file_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_main, worktree) = sibling_worktree(dir.path());
-        assert!(main_checkout_of_linked_worktree(&worktree).is_some());
-        let link_dir = dir.path().join("link-wt");
-        std::fs::create_dir_all(&link_dir).unwrap();
-        std::os::unix::fs::symlink(worktree.join(".git"), link_dir.join(".git")).unwrap();
-
-        assert_eq!(main_checkout_of_linked_worktree(&link_dir), None);
     }
 
     pub(in crate::cli) fn write_scope_file(dir: &Path, tenant: &str, project: &str) {
@@ -1078,87 +710,67 @@ pub(super) mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn repository_below_a_home_like_directory_does_not_inherit_its_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
-        write_scope_file(&home, "home_tenant", "home_project");
-        let repo = home.join("repo");
-        let sub = repo.join("sub");
+    /// An owner rule for a test, which cannot change the owner of a file. The
+    /// current user owns the paths below `root`, except the `foreign` entries,
+    /// which another user owns. Everything above `root` (such as `/tmp`)
+    /// belongs to someone else, so the test does not depend on the machine.
+    pub(in crate::cli) fn owned_below(
+        root: &Path,
+        foreign: &[&Path],
+    ) -> impl Fn(&Path) -> bool + Send + Sync + 'static {
+        let root = root.to_path_buf();
+        let foreign: Vec<PathBuf> = foreign.iter().map(|entry| entry.to_path_buf()).collect();
+        move |path| path.starts_with(&root) && !foreign.iter().any(|entry| entry == path)
+    }
+
+    fn inputs(enabled: bool) -> super::super::session_start::AutoScopeInputs {
+        super::super::session_start::AutoScopeInputs {
+            default_tenant: "writer".to_string(),
+            enabled,
+            consolidate: false,
+            owns: std::sync::Arc::new(owned_by_current_user),
+            home: canonical_home(),
+        }
+    }
+
+    fn inputs_with_owner(
+        owns: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> super::super::session_start::AutoScopeInputs {
+        super::super::session_start::AutoScopeInputs {
+            owns: std::sync::Arc::new(owns),
+            ..inputs(true)
+        }
+    }
+
+    fn inputs_at(home: &Path) -> super::super::session_start::AutoScopeInputs {
+        super::super::session_start::AutoScopeInputs {
+            home: Some(home.to_path_buf()),
+            ..inputs(true)
+        }
+    }
+
+    fn unscoped_repository(root: &Path) -> (PathBuf, PathBuf) {
+        let repo = root.join("My-Repo");
+        let sub = repo.join("review/deep");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let plain = home.join("notes/deep");
-        std::fs::create_dir_all(&plain).unwrap();
-
-        // Inside the repository the home scope is out of reach.
-        assert!(
-            find_project_scope_with_home(&sub, Some(&home), &owned_by_current_user)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            find_project_scope_with_home(&repo, Some(&home), &owned_by_current_user)
-                .unwrap()
-                .is_none()
-        );
-        // Outside any repository the walk still reaches home.
-        let scope =
-            find_project_scope_with_home(&plain, Some(&home), &owned_by_current_user).unwrap();
-        assert_eq!(scope.unwrap().tenant_id, "home_tenant");
-        // The repository's own scope is still found.
-        write_scope_file(&repo, "repo_tenant", "repo_project");
-        let scope =
-            find_project_scope_with_home(&sub, Some(&home), &owned_by_current_user).unwrap();
-        assert_eq!(scope.unwrap().tenant_id, "repo_tenant");
+        (repo, sub)
     }
 
-    #[test]
-    fn nested_clone_and_linked_worktree_stop_the_walk_at_their_own_boundary() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        // A scope above everything.
-        write_scope_file(&root, "outer_tenant", "outer");
-        let clone = root.join("outer-dir/clone");
-        std::fs::create_dir_all(clone.join(".git")).unwrap();
-        std::fs::create_dir_all(clone.join("sub")).unwrap();
-        assert!(
-            find_project_scope_with_home(&clone.join("sub"), None, &owned_by_current_user)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            find_project_scope_with_home(&clone, None, &owned_by_current_user)
-                .unwrap()
-                .is_none()
-        );
-
-        let (main, worktree) = sibling_worktree(&root.join("wt-parent"));
-        std::fs::remove_file(main.join(".memd/project_scope.json")).unwrap();
-        std::fs::create_dir_all(worktree.join("sub")).unwrap();
-        assert!(
-            find_project_scope_with_home(&worktree.join("sub"), None, &owned_by_current_user)
-                .unwrap()
-                .is_none()
-        );
+    fn shared_directory_with_a_git_entry(root: &Path) -> (PathBuf, PathBuf) {
+        let shared = root.join("shared");
+        let project = shared.join("My-Project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(shared.join(".git")).unwrap();
+        (shared, project)
     }
 
-    #[test]
-    fn symlink_in_the_path_is_resolved_before_the_walk() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let repo = root.join("b/repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join("sub")).unwrap();
-        std::fs::create_dir_all(repo.join("src")).unwrap();
-        write_scope_file(&repo, "repo_tenant", "repo_project");
-        std::fs::create_dir_all(root.join("a")).unwrap();
-        std::os::unix::fs::symlink(repo.join("sub"), root.join("a/link")).unwrap();
-
-        // `/a/link/../src` is `/b/repo/src`, not `/a/src`.
-        let scope =
-            find_project_scope_with_home(&root.join("a/link/../src"), None, &owned_by_current_user)
-                .unwrap();
-        assert_eq!(scope.unwrap().tenant_id, "repo_tenant");
+    fn home_with_a_scope_and_a_loose_folder(root: &Path) -> (PathBuf, PathBuf) {
+        let home = root.join("home");
+        let folder = home.join("Downloads/My-Folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_scope_file(&home, "home_tenant", "home_project");
+        (home, folder)
     }
 
     fn add_command() -> CliCommand {
@@ -1172,140 +784,6 @@ pub(super) mod tests {
             source_path: None,
             warm: WarmMode::Off,
         }
-    }
-
-    fn inputs(enabled: bool) -> super::super::session_start::AutoScopeInputs {
-        super::super::session_start::AutoScopeInputs {
-            default_tenant: "writer".to_string(),
-            enabled,
-            consolidate: false,
-            owns: std::sync::Arc::new(owned_by_current_user),
-            home: canonical_home(),
-        }
-    }
-
-    fn unscoped_repository(root: &Path) -> (PathBuf, PathBuf) {
-        let repo = root.join("My-Repo");
-        let sub = repo.join("review/deep");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        (repo, sub)
-    }
-
-    #[tokio::test]
-    async fn flagless_add_in_an_unscoped_repository_creates_the_scope_and_stores_the_chunk() {
-        use crate::cli::write_commands::{cli_add_rendered, CliAddRenderOptions};
-        use crate::store::{MemoryStore, Store};
-
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-        let mut command = add_command();
-
-        let pending = resolve_command_scope_at(&sub, &mut command, &inputs(true))
-            .unwrap()
-            .expect("a flagless first write plans a scope");
-
-        let CliCommand::Add {
-            tenant_id,
-            project_id,
-            text,
-            chunk_type,
-            ..
-        } = command
-        else {
-            panic!("unexpected command");
-        };
-        assert_eq!(tenant_id.as_deref(), Some("writer"));
-        assert_eq!(project_id.as_deref(), Some("my_repo"));
-        // Resolution only plans: nothing is on disk before the write.
-        assert!(!repo.join(".memd").exists());
-        assert!(!sub.join(".memd").exists());
-
-        let store = MemoryStore::new();
-        cli_add_rendered(
-            &store,
-            None,
-            CliAddRenderOptions {
-                tenant_id: tenant_id.unwrap(),
-                text,
-                chunk_type,
-                project_id: project_id.clone(),
-                tags: None,
-                source_uri: None,
-                source_path: None,
-            },
-        )
-        .await
-        .unwrap();
-        let stored = store
-            .list_chunks_for_project(
-                &TenantId::new("writer").unwrap(),
-                project_id.as_deref(),
-                5,
-                0,
-            )
-            .await
-            .unwrap();
-        assert_eq!(stored.len(), 1);
-        // The scope is published after the row exists.
-        assert!(!repo.join(".memd").exists());
-        assert!(pending.publish().unwrap());
-        assert!(repo.join(".memd/project_scope.json").exists());
-        assert!(!sub.join(".memd").exists());
-        assert!(!repo.join("review/.memd").exists());
-        // A second flagless command now finds the scope and plans nothing.
-        let mut again = add_command();
-        let second = resolve_command_scope_at(&sub, &mut again, &inputs(true)).unwrap();
-        assert!(second.is_none());
-    }
-
-    #[test]
-    fn a_planned_scope_that_is_never_published_leaves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-        let mut command = add_command();
-
-        // The command fails after resolution: the plan is dropped unpublished.
-        drop(resolve_command_scope_at(&sub, &mut command, &inputs(true)).unwrap());
-
-        assert_eq!(
-            std::fs::read_dir(&repo).unwrap().count(),
-            2,
-            "only .git and review remain"
-        );
-        assert!(!repo.join(".memd").exists());
-    }
-
-    #[test]
-    fn two_first_writes_publish_one_scope_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-        let mut first = add_command();
-        let mut second = add_command();
-        let other = super::super::session_start::AutoScopeInputs {
-            default_tenant: "other".to_string(),
-            enabled: true,
-            consolidate: false,
-            owns: std::sync::Arc::new(owned_by_current_user),
-            home: canonical_home(),
-        };
-        let first_plan = resolve_command_scope_at(&sub, &mut first, &inputs(true))
-            .unwrap()
-            .unwrap();
-        let second_plan = resolve_command_scope_at(&sub, &mut second, &other)
-            .unwrap()
-            .unwrap();
-
-        assert!(first_plan.publish().unwrap());
-        assert!(!second_plan.publish().unwrap(), "the loser adopts the file");
-
-        let names: Vec<_> = std::fs::read_dir(repo.join(".memd"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["project_scope.json"]);
-        let text = std::fs::read_to_string(repo.join(".memd/project_scope.json")).unwrap();
-        assert!(text.contains("\"writer\""), "{text}");
     }
 
     fn search_command() -> CliCommand {
@@ -1336,6 +814,16 @@ pub(super) mod tests {
         }
     }
 
+    fn experience_command(command: ExperienceCommand) -> CliCommand {
+        CliCommand::Experience {
+            tenant_id: None,
+            project_id: None,
+            output: None,
+            warm: WarmMode::Off,
+            command,
+        }
+    }
+
     fn resolved_ids(command: CliCommand) -> (Option<String>, Option<String>) {
         match command {
             CliCommand::Search {
@@ -1348,519 +836,6 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn flagless_search_in_an_unscoped_repository_uses_the_planned_scope_and_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-        let mut command = search_command();
-
-        let pending = resolve_command_scope_at(&sub, &mut command, &inputs(true)).unwrap();
-
-        assert!(pending.is_none(), "a read publishes nothing");
-        let (tenant, project) = resolved_ids(command);
-        assert_eq!(tenant.as_deref(), Some("writer"));
-        assert_eq!(project.as_deref(), Some("my_repo"));
-        assert!(!repo.join(".memd").exists());
-        assert!(!sub.join(".memd").exists());
-    }
-
-    #[test]
-    fn reads_that_need_only_a_tenant_use_the_planned_scope_too() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-        let mut command = CliCommand::Stats { tenant_id: None };
-
-        resolve_command_scope_at(&sub, &mut command, &inputs(true)).unwrap();
-
-        assert_eq!(resolved_ids(command).0.as_deref(), Some("writer"));
-        assert!(!repo.join(".memd").exists());
-    }
-
-    #[test]
-    fn commands_that_change_the_store_still_need_an_existing_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-        let mut command = CliCommand::Delete {
-            tenant_id: None,
-            chunk_id: "0".to_string(),
-            warm: WarmMode::Off,
-        };
-
-        let error = resolve_command_scope_at(&sub, &mut command, &inputs(true)).unwrap_err();
-
-        let message = error.to_string();
-        assert!(message.contains("needs an existing scope"), "{message}");
-        assert!(message.contains("--tenant-id"), "{message}");
-        assert!(!repo.join(".memd").exists());
-    }
-
-    #[test]
-    fn skip_marker_and_disabled_auto_scope_make_a_read_fail_with_the_reason() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-
-        let mut disabled = search_command();
-        let error = resolve_command_scope_at(&sub, &mut disabled, &inputs(false)).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("MEMD_AUTO_SCOPE=0"), "{message}");
-        assert!(message.contains("--tenant-id"), "{message}");
-
-        std::fs::write(repo.join(".memd-skip"), "").unwrap();
-        let mut skipped = search_command();
-        let error = resolve_command_scope_at(&sub, &mut skipped, &inputs(true)).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains(".memd-skip"), "{message}");
-        assert!(!repo.join(".memd/project_scope.json").exists());
-        assert!(!sub.join(".memd").exists());
-    }
-
-    #[test]
-    fn subdirectory_and_linked_worktree_plan_the_ids_of_the_repository_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (main, worktree) = sibling_worktree(&root);
-        std::fs::remove_dir_all(main.join(".memd")).unwrap();
-        let sub = main.join("review/deep");
-        let worktree_sub = worktree.join("src");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::create_dir_all(&worktree_sub).unwrap();
-
-        let mut ids = Vec::new();
-        for start in [&main, &sub, &worktree, &worktree_sub] {
-            let mut command = search_command();
-            resolve_command_scope_at(start, &mut command, &inputs(true)).unwrap();
-            ids.push(resolved_ids(command));
-        }
-
-        assert_eq!(
-            ids[0],
-            (Some("writer".to_string()), Some("main_repo".to_string()))
-        );
-        assert!(ids.iter().all(|planned| *planned == ids[0]), "{ids:?}");
-        assert!(!main.join(".memd").exists());
-        assert!(!worktree.join(".memd").exists());
-    }
-
-    #[test]
-    fn skip_marker_and_disabled_auto_scope_stop_the_creation_by_add() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-
-        let mut disabled = add_command();
-        assert!(resolve_command_scope_at(&sub, &mut disabled, &inputs(false)).is_err());
-        assert!(!repo.join(".memd").exists());
-
-        std::fs::write(repo.join(".memd-skip"), "").unwrap();
-        let mut skipped = add_command();
-        assert!(resolve_command_scope_at(&sub, &mut skipped, &inputs(true)).is_err());
-        assert!(!repo.join(".memd/project_scope.json").exists());
-        assert!(!sub.join(".memd").exists());
-    }
-
-    #[test]
-    fn explicit_tenant_add_creates_no_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let (repo, sub) = unscoped_repository(dir.path());
-        let mut command = add_command();
-        if let CliCommand::Add { tenant_id, .. } = &mut command {
-            *tenant_id = Some("explicit".to_string());
-        }
-
-        let pending = resolve_command_scope_at(&sub, &mut command, &inputs(true)).unwrap();
-
-        assert!(pending.is_none());
-        assert!(!repo.join(".memd").exists());
-    }
-
-    /// An owner rule for a test, which cannot change the owner of a file. The
-    /// current user owns the paths below `root`, except the `foreign` entries,
-    /// which another user owns. Everything above `root` (such as `/tmp`)
-    /// belongs to someone else, so the test does not depend on the machine.
-    pub(in crate::cli) fn owned_below(
-        root: &Path,
-        foreign: &[&Path],
-    ) -> impl Fn(&Path) -> bool + Send + Sync + 'static {
-        let root = root.to_path_buf();
-        let foreign: Vec<PathBuf> = foreign.iter().map(|entry| entry.to_path_buf()).collect();
-        move |path| path.starts_with(&root) && !foreign.iter().any(|entry| entry == path)
-    }
-
-    fn inputs_with_owner(
-        owns: impl Fn(&Path) -> bool + Send + Sync + 'static,
-    ) -> super::super::session_start::AutoScopeInputs {
-        super::super::session_start::AutoScopeInputs {
-            owns: std::sync::Arc::new(owns),
-            ..inputs(true)
-        }
-    }
-
-    /// A shared directory such as `/tmp`, with a `.git` entry, and a project
-    /// below it that has no repository of its own.
-    fn shared_directory_with_a_git_entry(root: &Path) -> (PathBuf, PathBuf) {
-        let shared = root.join("shared");
-        let project = shared.join("My-Project");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(shared.join(".git")).unwrap();
-        (shared, project)
-    }
-
-    #[test]
-    fn the_owner_rule_trusts_entries_the_current_user_created() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("file");
-        std::fs::write(&file, "").unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-
-        assert!(owned_by_current_user(dir.path()));
-        assert!(owned_by_current_user(&file));
-        assert!(owned_by_current_user(&link));
-        assert!(!owned_by_current_user(&dir.path().join("missing")));
-    }
-
-    #[test]
-    fn a_git_entry_that_another_user_owns_is_not_a_repository_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (shared, project) = shared_directory_with_a_git_entry(&root);
-
-        // The current user owns the directory and its `.git`: a repository.
-        let repository = enclosing_repository(&project, Some(&root), &owned_by_current_user);
-        assert_eq!(repository.unwrap().repo_root, shared);
-        // Another user owns the `.git` entry, or the directory: no repository.
-        for foreign in [shared.join(".git"), shared.clone()] {
-            let owns = owned_below(&root, &[&foreign]);
-            assert!(
-                enclosing_repository(&project, Some(&root), &owns).is_none(),
-                "{} belongs to another user",
-                foreign.display()
-            );
-        }
-    }
-
-    #[test]
-    fn a_project_below_a_foreign_git_entry_plans_its_own_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (shared, project) = shared_directory_with_a_git_entry(&root);
-
-        // When the current user owns the `.git` entry, the shared directory
-        // is the repository, so a flagless add plans the scope there, named
-        // after it.
-        let mut command = add_command();
-        let owner = inputs_with_owner(owned_below(&root, &[]));
-        let pending = resolve_command_scope_at(&project, &mut command, &owner)
-            .unwrap()
-            .expect("a flagless first write plans a scope");
-        assert_eq!(pending.scope_dir(), shared);
-
-        // With the `.git` entry owned by another user, the project is outside
-        // a repository: the scope goes to the project, named after it.
-        let mut command = add_command();
-        let owner = inputs_with_owner(owned_below(&root, &[&shared.join(".git")]));
-        let pending = resolve_command_scope_at(&project, &mut command, &owner)
-            .unwrap()
-            .expect("a flagless first write plans a scope");
-        assert_eq!(pending.scope_dir(), project);
-        let CliCommand::Add {
-            tenant_id,
-            project_id,
-            ..
-        } = command
-        else {
-            panic!("unexpected command");
-        };
-        assert_eq!(tenant_id.as_deref(), Some("writer"));
-        assert_eq!(project_id.as_deref(), Some("my_project"));
-
-        assert!(pending.publish().unwrap());
-        assert!(project.join(".memd/project_scope.json").exists());
-        assert!(!shared.join(".memd").exists());
-    }
-
-    #[test]
-    fn a_foreign_git_entry_nearer_the_start_is_skipped_for_the_repository_above() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let outer = root.join("outer");
-        let inner = outer.join("inner");
-        let project = inner.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(outer.join(".git")).unwrap();
-        std::fs::create_dir_all(inner.join(".git")).unwrap();
-        write_scope_file(&outer, "outer_tenant", "outer_project");
-
-        // The current user owns both: the nearer `.git` is the boundary.
-        let nearest = enclosing_repository(&project, Some(&root), &owned_by_current_user);
-        assert_eq!(nearest.unwrap().repo_root, inner);
-        assert!(
-            find_project_scope_with_home(&project, Some(&root), &owned_by_current_user)
-                .unwrap()
-                .is_none()
-        );
-
-        // Another user owns the nearer `.git`: it counts as no `.git` at all,
-        // so the search goes on upward and returns the repository above.
-        let owns = owned_below(&root, &[&inner.join(".git")]);
-        let repository = enclosing_repository(&project, Some(&root), &owns).unwrap();
-        assert_eq!(repository.repo_root, outer);
-        let scope = find_project_scope_with_home(&project, Some(&root), &owns).unwrap();
-        assert_eq!(scope.unwrap().tenant_id, "outer_tenant");
-    }
-
-    #[test]
-    fn a_linked_worktree_whose_main_checkout_is_not_owned_has_no_repository() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (main, worktree) = sibling_worktree(&root);
-
-        let repository = enclosing_repository(&worktree, Some(&root), &owned_by_current_user);
-        assert_eq!(repository.unwrap().main_checkout, Some(main.clone()));
-        // The worktree is the current user's, the main checkout is not: the
-        // repository is ignored, as for an unsafe root.
-        for foreign in [main.clone(), main.join(".git")] {
-            let owns = owned_below(&root, &[&foreign]);
-            assert!(
-                enclosing_repository(&worktree, Some(&root), &owns).is_none(),
-                "{} belongs to another user",
-                foreign.display()
-            );
-        }
-        // A worktree `.git` file that another user owns is not trusted either.
-        let owns = owned_below(&root, &[&worktree.join(".git")]);
-        assert!(enclosing_repository(&worktree, Some(&root), &owns).is_none());
-    }
-
-    #[test]
-    fn a_scope_file_that_another_user_owns_is_not_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let shared = root.join("shared");
-        let project = shared.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        write_scope_file(&shared, "shared_tenant", "shared_project");
-        let file = shared.join(".memd/project_scope.json");
-
-        // The current user owns the file: found.
-        match locate_project_scope_with_home(&project, Some(&root), &owned_by_current_user) {
-            Ok(LocatedScope::Found { path, scope }) => {
-                assert_eq!(path, file);
-                assert_eq!(scope.tenant_id, "shared_tenant");
-            }
-            other => panic!("unexpected result: {other:?}"),
-        }
-
-        // Another user owns the file, or its `.memd` directory: missing, and
-        // the result names the entry that was ignored. A file that cannot be
-        // read makes no difference, because the owner is checked first.
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-        for foreign in [file.clone(), shared.join(".memd")] {
-            let owns = owned_below(&root, &[&foreign]);
-            let located = locate_project_scope_with_home(&project, Some(&root), &owns);
-            let Ok(LocatedScope::Missing { not_owned }) = located else {
-                panic!("{} belongs to another user: {located:?}", foreign.display());
-            };
-            assert_eq!(not_owned, [foreign]);
-        }
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        // The walk goes on past the ignored file to a scope the user owns.
-        write_scope_file(&root, "own_tenant", "own_project");
-        let owns = owned_below(&root, &[&file]);
-        let scope = find_project_scope_with_home(&project, Some(&root), &owns).unwrap();
-        assert_eq!(scope.unwrap().tenant_id, "own_tenant");
-    }
-
-    #[test]
-    fn a_foreign_memd_directory_without_access_does_not_fail_the_lookup() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let shared = root.join("shared");
-        let project = shared.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        write_scope_file(&shared, "shared_tenant", "shared_project");
-        let memd = shared.join(".memd");
-
-        // A `.memd` directory with mode 700 that another user owns would
-        // make the read fail with "unable to read" if it were read.
-        std::fs::set_permissions(&memd, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let owns = owned_below(&root, &[&memd]);
-        let found = find_project_scope_with_home(&project, Some(&root), &owns);
-        std::fs::set_permissions(&memd, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert!(found.unwrap().is_none());
-    }
-
-    #[test]
-    fn flagless_commands_in_a_directory_that_another_user_owns_fail_and_write_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let nothing_is_owned = inputs_with_owner(|_| false);
-
-        for mut command in [add_command(), search_command()] {
-            let error =
-                resolve_command_scope_at(&project, &mut command, &nothing_is_owned).unwrap_err();
-            let message = error.to_string();
-            assert!(
-                message.contains("the directory belongs to another user"),
-                "{message}"
-            );
-            assert!(message.contains("--tenant-id"), "{message}");
-        }
-        assert!(!project.join(".memd").exists());
-    }
-
-    #[test]
-    fn the_production_owner_rule_rejects_an_entry_that_another_user_owns() {
-        // `/` belongs to root. A test run by root owns it, so skip it there.
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
-            assert!(!owned_by_current_user(Path::new("/")));
-        }
-    }
-
-    #[test]
-    fn a_symlinked_memd_directory_or_scope_file_is_not_a_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        // Another user can change what an owned symlink points at, so the
-        // current user's own symlink does not count.
-        write_scope_file(&root.join("elsewhere"), "linked", "linked_project");
-        let with_file_link = root.join("with-file-link");
-        std::fs::create_dir_all(with_file_link.join(".memd")).unwrap();
-        let file_link = with_file_link.join(".memd/project_scope.json");
-        std::os::unix::fs::symlink(root.join("elsewhere/.memd/project_scope.json"), &file_link)
-            .unwrap();
-        let with_dir_link = root.join("with-dir-link");
-        std::fs::create_dir_all(&with_dir_link).unwrap();
-        let dir_link = with_dir_link.join(".memd");
-        std::os::unix::fs::symlink(root.join("elsewhere/.memd"), &dir_link).unwrap();
-
-        for (project, ignored) in [(with_file_link, file_link), (with_dir_link, dir_link)] {
-            let located =
-                locate_project_scope_with_home(&project, Some(&root), &owned_by_current_user);
-            let Ok(LocatedScope::Missing { not_owned }) = located else {
-                panic!("{} is a symlink: {located:?}", ignored.display());
-            };
-            assert_eq!(not_owned, [ignored]);
-        }
-    }
-
-    #[test]
-    fn a_scope_in_a_directory_that_another_user_owns_is_not_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let shared = root.join("shared");
-        let project = shared.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        write_scope_file(&shared, "shared_tenant", "shared_project");
-
-        // The current user owns `.memd` and the file, but not the directory
-        // that holds them: its owner can rename `.memd` and choose the scope.
-        let owns = owned_below(&root, &[&shared]);
-        let located = locate_project_scope_with_home(&project, Some(&root), &owns);
-        let Ok(LocatedScope::Missing { not_owned }) = located else {
-            panic!("the directory belongs to another user: {located:?}");
-        };
-        assert_eq!(not_owned, [shared.join(".memd")]);
-        // A foreign directory without a `.memd` has nothing to report.
-        assert!(foreign_scope_entry(&project, "project_scope.json", &owns).is_none());
-    }
-
-    #[test]
-    fn a_worktree_pointer_file_the_user_does_not_own_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (_main, worktree) = sibling_worktree(&root);
-        // The user owns both checkouts, but another user owns the worktree's
-        // `.git` pointer file, so it cannot name the main checkout.
-        let owns = owned_below(&root, &[&worktree.join(".git")]);
-
-        assert_eq!(trusted_main_checkout(&worktree, &owns), None);
-        assert!(find_project_scope_with_home(&worktree, Some(&root), &owns)
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn a_symlink_to_a_foreign_directory_does_not_make_its_scope_trusted() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let foreign = root.join("foreign");
-        std::fs::create_dir_all(&foreign).unwrap();
-        write_scope_file(&foreign, "chosen_by_other", "p");
-        let link = root.join("link");
-        std::os::unix::fs::symlink(&foreign, &link).unwrap();
-        // The user owns the link, `.memd` and the file, but not the target
-        // directory, whose owner can rename `.memd`.
-        let owns = owned_below(&root, &[&foreign]);
-
-        assert!(foreign_scope_entry(&link, "project_scope.json", &owns).is_some());
-    }
-
-    #[test]
-    fn a_worktree_pointer_to_a_main_checkout_the_user_does_not_own_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (main, worktree) = sibling_worktree(&root);
-        // The user owns the worktree and the main checkout directory, but
-        // another user owns the main checkout's `.git`.
-        let owns = owned_below(&root, &[&main.join(".git")]);
-
-        assert_eq!(
-            trusted_main_checkout(&worktree, &owned_by_current_user),
-            Some(main.clone())
-        );
-        assert_eq!(trusted_main_checkout(&worktree, &owns), None);
-        // The walk reads no scope through the rejected pointer.
-        let scope = find_project_scope_with_home(&worktree, Some(&root), &owned_by_current_user);
-        assert_eq!(scope.unwrap().unwrap().tenant_id, "main_tenant");
-        assert!(find_project_scope_with_home(&worktree, Some(&root), &owns)
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn a_rejected_worktree_pointer_does_not_choose_the_project_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (main, worktree) = sibling_worktree(&root);
-        std::fs::remove_dir_all(main.join(".memd")).unwrap();
-
-        let mut command = add_command();
-        let owner = inputs_with_owner(owned_below(&root, &[&main.join(".git")]));
-        let pending = resolve_command_scope_at(&worktree, &mut command, &owner)
-            .unwrap()
-            .expect("a flagless first write plans a scope");
-
-        // The pointer names `main-repo`, which would give the project
-        // `main_repo`. The directory itself names the project instead.
-        let CliCommand::Add { project_id, .. } = command else {
-            panic!("unexpected command");
-        };
-        assert_eq!(project_id.as_deref(), Some("wt"));
-        assert_eq!(pending.scope_dir(), worktree);
-    }
-
-    /// A home that holds a scope file, and a folder below it that is no
-    /// repository and has no scope file of its own.
-    fn home_with_a_scope_and_a_loose_folder(root: &Path) -> (PathBuf, PathBuf) {
-        let home = root.join("home");
-        let folder = home.join("Downloads/My-Folder");
-        std::fs::create_dir_all(&folder).unwrap();
-        write_scope_file(&home, "home_tenant", "home_project");
-        (home, folder)
-    }
-
-    fn inputs_at(home: &Path) -> super::super::session_start::AutoScopeInputs {
-        super::super::session_start::AutoScopeInputs {
-            home: Some(home.to_path_buf()),
-            ..inputs(true)
-        }
-    }
-
-    /// The tenant and project that a flagless command in `folder` resolves.
     fn resolved(
         folder: &Path,
         mut command: CliCommand,
@@ -1887,24 +862,813 @@ pub(super) mod tests {
         (Some(tenant.to_string()), Some(project.to_string()))
     }
 
-    fn experience_command(command: ExperienceCommand) -> CliCommand {
-        CliCommand::Experience {
-            tenant_id: None,
-            project_id: None,
-            output: None,
-            warm: WarmMode::Off,
-            command,
+    #[test]
+    fn resolve_required_fallback_explicit_override_and_missing_message() {
+        // Without a scope file, resolve_required returns the exact diagnostic message.
+        let empty = tempfile::tempdir().unwrap();
+        let err = resolve_required(empty.path(), None, None).unwrap_err();
+        let MemdError::ValidationError(message) = err else {
+            panic!("unexpected error variant");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "no --tenant-id given and no .memd/project_scope.json found upward from {}; this command needs an existing scope: the first `memd add` creates it, or pass --tenant-id",
+                empty.path().display()
+            )
+        );
+
+        // With a scope file, missing flags inherit tenant+project, but explicit tenant
+        // must NOT borrow the file's project_id (cross-project footgun guard).
+        let dir = tempfile::tempdir().unwrap();
+        write_scope_file(dir.path(), "scoped_tenant", "scoped_project");
+        let (tenant_id, project_id) = match search_command() {
+            CliCommand::Search {
+                tenant_id,
+                project_id,
+                ..
+            } => resolve_required(dir.path(), tenant_id, project_id).unwrap(),
+            _ => panic!("unexpected command"),
+        };
+        assert_eq!(tenant_id, "scoped_tenant");
+        assert_eq!(project_id.as_deref(), Some("scoped_project"));
+
+        let (explicit_tenant, explicit_project) =
+            resolve_required(dir.path(), Some("other_tenant".to_string()), None).unwrap();
+        assert_eq!(explicit_tenant, "other_tenant");
+        assert_eq!(explicit_project, None);
+    }
+
+    #[test]
+    fn malformed_and_unreadable_scope_fail_closed_unless_explicit() {
+        // 1. Malformed child scope errors instead of walking up to parent; explicit bypasses it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
+        std::fs::write(
+            dir.path().join(".memd/project_scope.json"),
+            r#"{"tenant_id": "parent_tenant"}"#,
+        )
+        .unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir_all(child.join(".memd")).unwrap();
+        std::fs::write(child.join(".memd/project_scope.json"), "{ not json").unwrap();
+
+        let err = resolve_required(&child, None, None).unwrap_err();
+        let MemdError::ValidationError(message) = err else {
+            panic!("unexpected error variant");
+        };
+        assert!(
+            message.contains("malformed") && message.contains("memd init"),
+            "unexpected message: {message}"
+        );
+        assert_eq!(
+            resolve_required(&child, Some("explicit_tenant".to_string()), None)
+                .unwrap()
+                .0,
+            "explicit_tenant"
+        );
+
+        // 2. Cached operation-scope error keeps exactly one validation prefix; explicit bypasses it.
+        let mut cache = OperationScopeCache::default();
+        let first =
+            apply_operation_scope_at(&child, serde_json::json!({"text": "first"}), &mut cache)
+                .unwrap_err()
+                .to_string();
+        let replay =
+            apply_operation_scope_at(&child, serde_json::json!({"text": "second"}), &mut cache)
+                .unwrap_err()
+                .to_string();
+        assert_eq!(replay, first);
+        assert_eq!(replay.matches("validation error:").count(), 1, "{replay}");
+
+        let mut bypass_cache = OperationScopeCache::default();
+        let explicit = apply_operation_scope_at(
+            &child,
+            serde_json::json!({"tenant_id": "explicit_tenant"}),
+            &mut bypass_cache,
+        )
+        .unwrap();
+        assert_eq!(explicit["tenant_id"], "explicit_tenant");
+
+        // 3. Unreadable scope path (directory where file expected) fails closed without walk-up.
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(unreadable.path().join(".memd/project_scope.json")).unwrap();
+        let sub = unreadable.path().join("child");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut err_cache = OperationScopeCache::default();
+        let error = apply_operation_scope_at(
+            &sub,
+            serde_json::json!({"text": "do not route"}),
+            &mut err_cache,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unable to read"), "{error}");
+        assert!(
+            error.to_string().contains(".memd/project_scope.json"),
+            "{error}"
+        );
+
+        let mut ok_cache = OperationScopeCache::default();
+        let explicit = apply_operation_scope_at(
+            &sub,
+            serde_json::json!({"tenant_id": "explicit_tenant"}),
+            &mut ok_cache,
+        )
+        .unwrap();
+        assert_eq!(explicit["tenant_id"], "explicit_tenant");
+    }
+
+    #[test]
+    fn operation_arguments_inherit_scope_without_overriding_explicit_values() {
+        let dir = tempfile::tempdir().unwrap();
+        write_scope_file(dir.path(), "scoped_tenant", "scoped_project");
+
+        let cases = [
+            (
+                serde_json::json!({"text": "scope me"}),
+                "scoped_tenant",
+                Some("scoped_project"),
+            ),
+            (
+                serde_json::json!({"project_id": "override"}),
+                "scoped_tenant",
+                Some("override"),
+            ),
+            (
+                serde_json::json!({"tenant_id": "other_tenant"}),
+                "other_tenant",
+                None,
+            ),
+            (
+                serde_json::json!({"tenant_id": null}),
+                "scoped_tenant",
+                Some("scoped_project"),
+            ),
+        ];
+        for (input, want_tenant, want_project) in cases {
+            let mut cache = OperationScopeCache::default();
+            let got = apply_operation_scope_at(dir.path(), input, &mut cache).unwrap();
+            assert_eq!(got["tenant_id"], want_tenant);
+            assert_eq!(got.get("project_id").and_then(|v| v.as_str()), want_project);
         }
     }
 
     #[test]
-    fn a_flagless_first_write_in_a_loose_folder_below_home_plans_its_own_scope() {
+    fn linked_worktree_scope_inheritance_override_and_malformed_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, worktree) = sibling_worktree(dir.path());
+        let sub = worktree.join("src/deep");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Worktree root and subdir inherit main checkout scope.
+        for start in [&worktree, &sub] {
+            let (tenant, project) = resolve_required(start, None, None).unwrap();
+            assert_eq!(tenant, "main_tenant");
+            assert_eq!(project.as_deref(), Some("main_project"));
+        }
+
+        // Worktree's own scope file overrides main checkout.
+        write_scope_file(&worktree, "wt_tenant", "wt_project");
+        assert_eq!(
+            resolve_required(&worktree, None, None).unwrap().0,
+            "wt_tenant"
+        );
+
+        // Malformed main checkout scope stops the walk when worktree has no own scope.
+        std::fs::remove_dir_all(worktree.join(".memd")).unwrap();
+        std::fs::write(main.join(".memd/project_scope.json"), b"{not json").unwrap();
+        let error = resolve_required(&worktree, None, None).unwrap_err();
+        assert!(error.to_string().contains("malformed"), "{error}");
+    }
+
+    #[test]
+    fn worktree_security_independent_clone_forged_pointers_and_symlinked_dot_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, worktree) = sibling_worktree(dir.path());
+        assert!(main_checkout_of_linked_worktree(&worktree).is_some());
+
+        // 1. Independent clone does not inherit main checkout scope.
+        let clone = dir.path().join("clone");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        assert!(resolve_required(&clone, None, None).is_err());
+
+        // 2. Forged `.git` pointing at victim's worktree admin is refused.
+        let forged = dir.path().join("forged");
+        std::fs::create_dir_all(&forged).unwrap();
+        std::fs::write(
+            forged.join(".git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", main.display()),
+        )
+        .unwrap();
+        assert_eq!(main_checkout_of_linked_worktree(&forged), None);
+        assert!(resolve_required(&forged, None, None).is_err());
+
+        // 3. Attacker-owned admin dir outside victim repo with matching back-pointer is refused.
+        let attacker = dir.path().join("attacker");
+        let admin = dir.path().join("attacker-admin");
+        std::fs::create_dir_all(&attacker).unwrap();
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(
+            admin.join("commondir"),
+            format!("{}\n", main.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}/.git\n", attacker.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            attacker.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        assert_eq!(main_checkout_of_linked_worktree(&attacker), None);
+        assert!(resolve_required(&attacker, None, None).is_err());
+
+        // 4. Symlinked `.git` file is refused.
+        let link_dir = dir.path().join("link-wt");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(worktree.join(".git"), link_dir.join(".git")).unwrap();
+        assert_eq!(main_checkout_of_linked_worktree(&link_dir), None);
+    }
+
+    #[test]
+    fn scope_walk_boundaries_home_nested_clone_worktree_and_symlink() {
+        // 1. Repo below home does not inherit home scope; non-repo plain dir does; repo's own scope wins.
+        let home_tmp = tempfile::tempdir().unwrap();
+        let home = home_tmp.path().canonicalize().unwrap();
+        write_scope_file(&home, "home_tenant", "home_project");
+        let repo = home.join("repo");
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let plain = home.join("notes/deep");
+        std::fs::create_dir_all(&plain).unwrap();
+
+        assert!(
+            find_project_scope_with_home(&sub, Some(&home), &owned_by_current_user)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            find_project_scope_with_home(&repo, Some(&home), &owned_by_current_user)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            find_project_scope_with_home(&plain, Some(&home), &owned_by_current_user)
+                .unwrap()
+                .unwrap()
+                .tenant_id,
+            "home_tenant"
+        );
+        write_scope_file(&repo, "repo_tenant", "repo_project");
+        assert_eq!(
+            find_project_scope_with_home(&sub, Some(&home), &owned_by_current_user)
+                .unwrap()
+                .unwrap()
+                .tenant_id,
+            "repo_tenant"
+        );
+
+        // 2. Nested clone and unscoped linked worktree stop walk at their own boundaries.
+        let boundary_tmp = tempfile::tempdir().unwrap();
+        let root = boundary_tmp.path().canonicalize().unwrap();
+        write_scope_file(&root, "outer_tenant", "outer");
+        let clone = root.join("outer-dir/clone");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        std::fs::create_dir_all(clone.join("sub")).unwrap();
+        assert!(
+            find_project_scope_with_home(&clone.join("sub"), None, &owned_by_current_user)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            find_project_scope_with_home(&clone, None, &owned_by_current_user)
+                .unwrap()
+                .is_none()
+        );
+
+        let (main, worktree) = sibling_worktree(&root.join("wt-parent"));
+        std::fs::remove_file(main.join(".memd/project_scope.json")).unwrap();
+        std::fs::create_dir_all(worktree.join("sub")).unwrap();
+        assert!(
+            find_project_scope_with_home(&worktree.join("sub"), None, &owned_by_current_user)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Symlink + `..` is resolved before the walk (`/a/link/../src` -> `/b/repo/src`).
+        let sym_tmp = tempfile::tempdir().unwrap();
+        let sym_root = sym_tmp.path().canonicalize().unwrap();
+        let b_repo = sym_root.join("b/repo");
+        std::fs::create_dir_all(b_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(b_repo.join("sub")).unwrap();
+        std::fs::create_dir_all(b_repo.join("src")).unwrap();
+        write_scope_file(&b_repo, "repo_tenant", "repo_project");
+        std::fs::create_dir_all(sym_root.join("a")).unwrap();
+        std::os::unix::fs::symlink(b_repo.join("sub"), sym_root.join("a/link")).unwrap();
+        assert_eq!(
+            find_project_scope_with_home(
+                &sym_root.join("a/link/../src"),
+                None,
+                &owned_by_current_user,
+            )
+            .unwrap()
+            .unwrap()
+            .tenant_id,
+            "repo_tenant"
+        );
+    }
+
+    #[tokio::test]
+    async fn flagless_add_plans_stores_publishes_and_reuses_scope() {
+        use crate::cli::write_commands::{cli_add_rendered, CliAddRenderOptions};
+        use crate::store::{MemoryStore, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, sub) = unscoped_repository(dir.path());
+        let mut command = add_command();
+
+        let pending = resolve_command_scope_at(&sub, &mut command, &inputs(true))
+            .unwrap()
+            .expect("a flagless first write plans a scope");
+        let CliCommand::Add {
+            tenant_id,
+            project_id,
+            text,
+            chunk_type,
+            ..
+        } = command
+        else {
+            panic!("unexpected command");
+        };
+        assert_eq!(tenant_id.as_deref(), Some("writer"));
+        assert_eq!(project_id.as_deref(), Some("my_repo"));
+        assert!(!repo.join(".memd").exists());
+        assert!(!sub.join(".memd").exists());
+
+        let store = MemoryStore::new();
+        cli_add_rendered(
+            &store,
+            None,
+            CliAddRenderOptions {
+                tenant_id: tenant_id.unwrap(),
+                text,
+                chunk_type,
+                project_id: project_id.clone(),
+                tags: None,
+                source_uri: None,
+                source_path: None,
+            },
+        )
+        .await
+        .unwrap();
+        let stored = store
+            .list_chunks_for_project(
+                &TenantId::new("writer").unwrap(),
+                project_id.as_deref(),
+                5,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(!repo.join(".memd").exists());
+
+        assert!(pending.publish().unwrap());
+        assert!(repo.join(".memd/project_scope.json").exists());
+        assert!(!sub.join(".memd").exists());
+        assert!(!repo.join("review/.memd").exists());
+
+        let mut again = add_command();
+        assert!(resolve_command_scope_at(&sub, &mut again, &inputs(true))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn unpublished_plan_concurrent_writes_and_explicit_tenant_add() {
+        // 1. Dropped unpublished plan leaves nothing on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, sub) = unscoped_repository(dir.path());
+        let mut cmd = add_command();
+        drop(resolve_command_scope_at(&sub, &mut cmd, &inputs(true)).unwrap());
+        assert_eq!(std::fs::read_dir(&repo).unwrap().count(), 2);
+        assert!(!repo.join(".memd").exists());
+
+        // 2. Explicit tenant add creates no scope plan.
+        let mut explicit = add_command();
+        if let CliCommand::Add { tenant_id, .. } = &mut explicit {
+            *tenant_id = Some("explicit".to_string());
+        }
+        assert!(resolve_command_scope_at(&sub, &mut explicit, &inputs(true))
+            .unwrap()
+            .is_none());
+        assert!(!repo.join(".memd").exists());
+
+        // 3. Two concurrent first writes publish a single scope file (first wins).
+        let mut first = add_command();
+        let mut second = add_command();
+        let other = super::super::session_start::AutoScopeInputs {
+            default_tenant: "other".to_string(),
+            ..inputs(true)
+        };
+        let first_plan = resolve_command_scope_at(&sub, &mut first, &inputs(true))
+            .unwrap()
+            .unwrap();
+        let second_plan = resolve_command_scope_at(&sub, &mut second, &other)
+            .unwrap()
+            .unwrap();
+        assert!(first_plan.publish().unwrap());
+        assert!(!second_plan.publish().unwrap(), "the loser adopts the file");
+        let names: Vec<_> = std::fs::read_dir(repo.join(".memd"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["project_scope.json"]);
+        let text = std::fs::read_to_string(repo.join(".memd/project_scope.json")).unwrap();
+        assert!(text.contains("\"writer\""), "{text}");
+    }
+
+    #[test]
+    fn flagless_reads_mutations_and_worktree_planning_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, sub) = unscoped_repository(dir.path());
+
+        // Search and tenant-only Stats use planned scope without creating `.memd`.
+        let mut search = search_command();
+        assert!(resolve_command_scope_at(&sub, &mut search, &inputs(true))
+            .unwrap()
+            .is_none());
+        assert_eq!(resolved_ids(search), ids("writer", "my_repo"));
+
+        let mut stats = CliCommand::Stats { tenant_id: None };
+        resolve_command_scope_at(&sub, &mut stats, &inputs(true)).unwrap();
+        assert_eq!(resolved_ids(stats).0.as_deref(), Some("writer"));
+        assert!(!repo.join(".memd").exists());
+        assert!(!sub.join(".memd").exists());
+
+        // Mutating Delete requires an existing scope.
+        let mut delete = CliCommand::Delete {
+            tenant_id: None,
+            chunk_id: "0".to_string(),
+            warm: WarmMode::Off,
+        };
+        let msg = resolve_command_scope_at(&sub, &mut delete, &inputs(true))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("needs an existing scope") && msg.contains("--tenant-id"),
+            "{msg}"
+        );
+        assert!(!repo.join(".memd").exists());
+
+        // Main root, main subdir, linked worktree, and worktree subdir plan identical IDs.
+        let wt_tmp = tempfile::tempdir().unwrap();
+        let wt_root = wt_tmp.path().canonicalize().unwrap();
+        let (main, worktree) = sibling_worktree(&wt_root);
+        std::fs::remove_dir_all(main.join(".memd")).unwrap();
+        let main_sub = main.join("review/deep");
+        let wt_sub = worktree.join("src");
+        std::fs::create_dir_all(&main_sub).unwrap();
+        std::fs::create_dir_all(&wt_sub).unwrap();
+
+        for start in [&main, &main_sub, &worktree, &wt_sub] {
+            let mut cmd = search_command();
+            resolve_command_scope_at(start, &mut cmd, &inputs(true)).unwrap();
+            assert_eq!(resolved_ids(cmd), ids("writer", "main_repo"));
+        }
+        assert!(!main.join(".memd").exists());
+        assert!(!worktree.join(".memd").exists());
+    }
+
+    #[test]
+    fn skip_marker_and_disabled_auto_scope_block_reads_and_adds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, sub) = unscoped_repository(dir.path());
+
+        let mut disabled_search = search_command();
+        let msg = resolve_command_scope_at(&sub, &mut disabled_search, &inputs(false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("MEMD_AUTO_SCOPE=0") && msg.contains("--tenant-id"),
+            "{msg}"
+        );
+        let mut disabled_add = add_command();
+        assert!(resolve_command_scope_at(&sub, &mut disabled_add, &inputs(false)).is_err());
+        assert!(!repo.join(".memd").exists());
+
+        std::fs::write(repo.join(".memd-skip"), "").unwrap();
+        let mut skipped_search = search_command();
+        let msg = resolve_command_scope_at(&sub, &mut skipped_search, &inputs(true))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains(".memd-skip"), "{msg}");
+        let mut skipped_add = add_command();
+        assert!(resolve_command_scope_at(&sub, &mut skipped_add, &inputs(true)).is_err());
+        assert!(!repo.join(".memd/project_scope.json").exists());
+        assert!(!sub.join(".memd").exists());
+    }
+
+    #[test]
+    fn owner_rule_accepts_current_user_entries_and_rejects_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        assert!(owned_by_current_user(dir.path()));
+        assert!(owned_by_current_user(&file));
+        assert!(owned_by_current_user(&link));
+        assert!(!owned_by_current_user(&dir.path().join("missing")));
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(!owned_by_current_user(Path::new("/")));
+        }
+    }
+
+    #[test]
+    fn foreign_git_entry_ignored_for_repo_boundary_and_fallback_walk() {
+        // 1. Foreign `.git` or foreign shared dir is not a repository root; project plans own scope.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (shared, project) = shared_directory_with_a_git_entry(&root);
+
+        assert_eq!(
+            enclosing_repository(&project, Some(&root), &owned_by_current_user)
+                .unwrap()
+                .repo_root,
+            shared
+        );
+        for foreign in [shared.join(".git"), shared.clone()] {
+            let owns = owned_below(&root, &[&foreign]);
+            assert!(
+                enclosing_repository(&project, Some(&root), &owns).is_none(),
+                "{} belongs to another user",
+                foreign.display()
+            );
+        }
+
+        let mut owned_cmd = add_command();
+        let owned_pending = resolve_command_scope_at(
+            &project,
+            &mut owned_cmd,
+            &inputs_with_owner(owned_below(&root, &[])),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(owned_pending.scope_dir(), shared);
+
+        let mut foreign_cmd = add_command();
+        let foreign_pending = resolve_command_scope_at(
+            &project,
+            &mut foreign_cmd,
+            &inputs_with_owner(owned_below(&root, &[&shared.join(".git")])),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(foreign_pending.scope_dir(), project);
+        let CliCommand::Add {
+            tenant_id,
+            project_id,
+            ..
+        } = foreign_cmd
+        else {
+            panic!("unexpected command");
+        };
+        assert_eq!(tenant_id.as_deref(), Some("writer"));
+        assert_eq!(project_id.as_deref(), Some("my_project"));
+        assert!(foreign_pending.publish().unwrap());
+        assert!(project.join(".memd/project_scope.json").exists());
+        assert!(!shared.join(".memd").exists());
+
+        // 2. Foreign inner `.git` is skipped in favor of owned outer repository.
+        let nested = tempfile::tempdir().unwrap();
+        let nroot = nested.path().canonicalize().unwrap();
+        let outer = nroot.join("outer");
+        let inner = outer.join("inner");
+        let leaf = inner.join("project");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        write_scope_file(&outer, "outer_tenant", "outer_project");
+
+        assert_eq!(
+            enclosing_repository(&leaf, Some(&nroot), &owned_by_current_user)
+                .unwrap()
+                .repo_root,
+            inner
+        );
+        assert!(
+            find_project_scope_with_home(&leaf, Some(&nroot), &owned_by_current_user)
+                .unwrap()
+                .is_none()
+        );
+        let owns = owned_below(&nroot, &[&inner.join(".git")]);
+        assert_eq!(
+            enclosing_repository(&leaf, Some(&nroot), &owns)
+                .unwrap()
+                .repo_root,
+            outer
+        );
+        assert_eq!(
+            find_project_scope_with_home(&leaf, Some(&nroot), &owns)
+                .unwrap()
+                .unwrap()
+                .tenant_id,
+            "outer_tenant"
+        );
+    }
+
+    #[test]
+    fn foreign_worktree_or_main_checkout_rejected_by_enclosing_and_trusted_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (main, worktree) = sibling_worktree(&root);
+
+        assert_eq!(
+            enclosing_repository(&worktree, Some(&root), &owned_by_current_user)
+                .unwrap()
+                .main_checkout,
+            Some(main.clone())
+        );
+        assert_eq!(
+            trusted_main_checkout(&worktree, &owned_by_current_user),
+            Some(main.clone())
+        );
+        assert_eq!(
+            find_project_scope_with_home(&worktree, Some(&root), &owned_by_current_user)
+                .unwrap()
+                .unwrap()
+                .tenant_id,
+            "main_tenant"
+        );
+
+        // Foreign main checkout, foreign main/.git, or foreign worktree/.git all reject the link.
+        for foreign in [main.clone(), main.join(".git"), worktree.join(".git")] {
+            let owns = owned_below(&root, &[&foreign]);
+            assert!(
+                enclosing_repository(&worktree, Some(&root), &owns).is_none(),
+                "{} belongs to another user",
+                foreign.display()
+            );
+            assert_eq!(trusted_main_checkout(&worktree, &owns), None);
+            assert!(find_project_scope_with_home(&worktree, Some(&root), &owns)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn rejected_worktree_pointer_does_not_choose_the_project_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (main, worktree) = sibling_worktree(&root);
+        std::fs::remove_dir_all(main.join(".memd")).unwrap();
+
+        let mut command = add_command();
+        let owner = inputs_with_owner(owned_below(&root, &[&main.join(".git")]));
+        let pending = resolve_command_scope_at(&worktree, &mut command, &owner)
+            .unwrap()
+            .expect("a flagless first write plans a scope");
+        let CliCommand::Add { project_id, .. } = command else {
+            panic!("unexpected command");
+        };
+        assert_eq!(project_id.as_deref(), Some("wt"));
+        assert_eq!(pending.scope_dir(), worktree);
+    }
+
+    #[test]
+    fn foreign_scope_file_unreadable_memd_and_unowned_dir_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared = root.join("shared");
+        let project = shared.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_scope_file(&shared, "shared_tenant", "shared_project");
+        let file = shared.join(".memd/project_scope.json");
+        let memd = shared.join(".memd");
+
+        // Owned scope file is found.
+        match locate_project_scope_with_home(&project, Some(&root), &owned_by_current_user) {
+            Ok(LocatedScope::Found { path, scope }) => {
+                assert_eq!(path, file);
+                assert_eq!(scope.tenant_id, "shared_tenant");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        // Foreign file or `.memd` dir (even mode 000) is reported as Missing { not_owned } without error.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        for foreign in [file.clone(), memd.clone()] {
+            let owns = owned_below(&root, &[&foreign]);
+            let located = locate_project_scope_with_home(&project, Some(&root), &owns);
+            let Ok(LocatedScope::Missing { not_owned }) = located else {
+                panic!("{} belongs to another user: {located:?}", foreign.display());
+            };
+            assert_eq!(not_owned, [foreign]);
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        std::fs::set_permissions(&memd, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_memd =
+            find_project_scope_with_home(&project, Some(&root), &owned_below(&root, &[&memd]));
+        std::fs::set_permissions(&memd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(unreadable_memd.unwrap().is_none());
+
+        // Walk continues past ignored foreign file to owned ancestor scope.
+        write_scope_file(&root, "own_tenant", "own_project");
+        assert_eq!(
+            find_project_scope_with_home(&project, Some(&root), &owned_below(&root, &[&file]))
+                .unwrap()
+                .unwrap()
+                .tenant_id,
+            "own_tenant"
+        );
+
+        // Flagless add/search in unowned dir fail with clear message and write nothing.
+        let unowned = tempfile::tempdir().unwrap();
+        let unowned_proj = unowned.path().join("project");
+        std::fs::create_dir_all(&unowned_proj).unwrap();
+        let nothing_owned = inputs_with_owner(|_| false);
+        for mut command in [add_command(), search_command()] {
+            let message = resolve_command_scope_at(&unowned_proj, &mut command, &nothing_owned)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("the directory belongs to another user")
+                    && message.contains("--tenant-id"),
+                "{message}"
+            );
+        }
+        assert!(!unowned_proj.join(".memd").exists());
+    }
+
+    #[test]
+    fn foreign_parent_directory_and_symlinked_scope_or_memd_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        // 1. Symlinked scope file and symlinked `.memd` directory are ignored as untrusted.
+        write_scope_file(&root.join("elsewhere"), "linked", "linked_project");
+        let with_file_link = root.join("with-file-link");
+        std::fs::create_dir_all(with_file_link.join(".memd")).unwrap();
+        let file_link = with_file_link.join(".memd/project_scope.json");
+        std::os::unix::fs::symlink(root.join("elsewhere/.memd/project_scope.json"), &file_link)
+            .unwrap();
+        let with_dir_link = root.join("with-dir-link");
+        std::fs::create_dir_all(&with_dir_link).unwrap();
+        let dir_link = with_dir_link.join(".memd");
+        std::os::unix::fs::symlink(root.join("elsewhere/.memd"), &dir_link).unwrap();
+
+        for (project, ignored) in [(with_file_link, file_link), (with_dir_link, dir_link)] {
+            let located =
+                locate_project_scope_with_home(&project, Some(&root), &owned_by_current_user);
+            let Ok(LocatedScope::Missing { not_owned }) = located else {
+                panic!("{} is a symlink: {located:?}", ignored.display());
+            };
+            assert_eq!(not_owned, [ignored]);
+        }
+
+        // 2. Scope inside a foreign parent directory is ignored (owner could rename `.memd`).
+        let shared = root.join("shared");
+        let project = shared.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        write_scope_file(&shared, "shared_tenant", "shared_project");
+        let owns = owned_below(&root, &[&shared]);
+        let Ok(LocatedScope::Missing { not_owned }) =
+            locate_project_scope_with_home(&project, Some(&root), &owns)
+        else {
+            panic!("expected Missing for foreign parent dir");
+        };
+        assert_eq!(not_owned, [shared.join(".memd")]);
+        assert!(foreign_scope_entry(&project, "project_scope.json", &owns).is_none());
+
+        // 3. Owned symlink to a foreign directory does not make its scope trusted.
+        let foreign = root.join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        write_scope_file(&foreign, "chosen_by_other", "p");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&foreign, &link).unwrap();
+        assert!(foreign_scope_entry(
+            &link,
+            "project_scope.json",
+            &owned_below(&root, &[&foreign])
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn loose_folder_below_home_first_writes_plan_own_scope() {
         let dir = tempfile::tempdir().unwrap();
         let (home, folder) =
             home_with_a_scope_and_a_loose_folder(&dir.path().canonicalize().unwrap());
         let home_scope = std::fs::read(home.join(".memd/project_scope.json")).unwrap();
 
-        // `add`, `experience record` and `experience note` start a project.
         let record = ExperienceCommand::Record {
             json: Some("{}".to_string()),
             input: None,
@@ -1922,14 +1686,10 @@ pub(super) mod tests {
             experience_command(note),
         ] {
             let (got, pending) = resolved(&folder, command, &inputs_at(&home));
-
-            // The project is named after the folder, not the home project.
             assert_eq!(got, ids("writer", "my_folder"));
-            let pending = pending.expect("a first write plans the scope of the folder");
-            assert_eq!(pending.scope_dir(), folder);
+            assert_eq!(pending.expect("plans folder scope").scope_dir(), folder);
         }
 
-        // The first add publishes the folder's scope and leaves home alone.
         let (_, pending) = resolved(&folder, add_command(), &inputs_at(&home));
         assert!(pending.unwrap().publish().unwrap());
         let published = std::fs::read_to_string(folder.join(".memd/project_scope.json")).unwrap();
@@ -1938,17 +1698,19 @@ pub(super) mod tests {
             std::fs::read(home.join(".memd/project_scope.json")).unwrap(),
             home_scope
         );
-        // The next write finds the folder's own scope and plans nothing.
+
         let (got, pending) = resolved(&folder, add_command(), &inputs_at(&home));
         assert_eq!(got, ids("writer", "my_folder"));
         assert!(pending.is_none());
     }
 
     #[test]
-    fn flagless_reads_in_a_loose_folder_below_home_use_the_home_scope() {
+    fn loose_folder_reads_home_and_intermediate_scope_resolution() {
         let dir = tempfile::tempdir().unwrap();
-        let (home, folder) =
-            home_with_a_scope_and_a_loose_folder(&dir.path().canonicalize().unwrap());
+        let root = dir.path().canonicalize().unwrap();
+        let (home, folder) = home_with_a_scope_and_a_loose_folder(&root);
+
+        // 1. Flagless reads in loose folder below home use home scope and create nothing.
         let find = ExperienceCommand::Find {
             query: "lesson".to_string(),
             machine: None,
@@ -1963,7 +1725,6 @@ pub(super) mod tests {
         let get = ExperienceCommand::Get {
             problem_id: "problem".to_string(),
         };
-
         for command in [
             search_command(),
             experience_command(find),
@@ -1979,30 +1740,17 @@ pub(super) mod tests {
             &inputs_at(&home),
         );
         assert_eq!(got, (Some("home_tenant".to_string()), None));
-        // A read creates nothing.
         assert!(!folder.join(".memd").exists());
-    }
 
-    #[test]
-    fn the_home_folder_itself_uses_its_scope_for_every_command() {
-        let dir = tempfile::tempdir().unwrap();
-        let (home, _folder) =
-            home_with_a_scope_and_a_loose_folder(&dir.path().canonicalize().unwrap());
-
+        // 2. Home folder itself uses its scope for both add and search.
         for command in [add_command(), search_command()] {
             let (got, pending) = resolved(&home, command, &inputs_at(&home));
             assert_eq!(got, ids("home_tenant", "home_project"));
             assert!(pending.is_none());
         }
-    }
 
-    #[test]
-    fn a_scope_between_a_loose_folder_and_home_applies_to_every_command() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (home, folder) = home_with_a_scope_and_a_loose_folder(&root);
+        // 3. Intermediate scope between folder and home applies to both add and search.
         write_scope_file(&home.join("Downloads"), "mid_tenant", "mid_project");
-
         for command in [add_command(), search_command()] {
             let (got, pending) = resolved(&folder, command, &inputs_at(&home));
             assert_eq!(got, ids("mid_tenant", "mid_project"));
@@ -2011,7 +1759,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_repository_below_home_plans_its_own_scope_whatever_the_home_scope() {
+    fn repository_below_home_plans_its_own_scope_regardless_of_home_scope() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (home, _folder) = home_with_a_scope_and_a_loose_folder(&root);

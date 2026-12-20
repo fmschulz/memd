@@ -96,67 +96,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_claude_wins() {
-        assert_eq!(
-            resolve_backend(Some("claude"), true, false).unwrap(),
-            Backend::Claude
-        );
-    }
-
-    #[test]
-    fn explicit_codex_wins() {
-        assert_eq!(
-            resolve_backend(Some("codex"), false, true).unwrap(),
-            Backend::Codex
-        );
-    }
-
-    #[test]
-    fn explicit_is_case_insensitive() {
-        assert_eq!(
-            resolve_backend(Some("  Codex  "), false, false).unwrap(),
-            Backend::Codex
-        );
-    }
-
-    #[test]
-    fn auto_prefers_codex_when_env_present() {
-        assert_eq!(
-            resolve_backend(Some("auto"), true, true).unwrap(),
-            Backend::Codex
-        );
-        assert_eq!(resolve_backend(None, true, true).unwrap(), Backend::Codex);
-    }
-
-    #[test]
-    fn auto_falls_back_to_claude() {
-        assert_eq!(resolve_backend(None, false, true).unwrap(), Backend::Claude);
-    }
-
-    #[test]
-    fn auto_hard_errors_when_nothing_available() {
+    fn resolve_backend_precedence_and_errors() {
+        for (explicit, has_codex, has_claude, expected) in [
+            (Some("claude"), true, false, Backend::Claude),
+            (Some("codex"), false, true, Backend::Codex),
+            (Some("  Codex  "), false, false, Backend::Codex),
+            (Some("mock"), false, false, Backend::Mock),
+            (Some("auto"), true, true, Backend::Codex),
+            (None, true, true, Backend::Codex),
+            (None, false, true, Backend::Claude),
+        ] {
+            assert_eq!(
+                resolve_backend(explicit, has_codex, has_claude).unwrap(),
+                expected,
+                "case ({explicit:?}, {has_codex}, {has_claude})"
+            );
+        }
         assert!(resolve_backend(None, false, false).is_err());
-    }
-
-    #[test]
-    fn invalid_value_errors() {
         assert!(resolve_backend(Some("gpt"), true, true).is_err());
-    }
-
-    #[test]
-    fn explicit_mock_selects_mock() {
-        assert_eq!(
-            resolve_backend(Some("mock"), false, false).unwrap(),
-            Backend::Mock
-        );
-    }
-
-    #[test]
-    fn auto_never_selects_mock() {
-        // Mock is only reachable via an explicit opt-in.
-        assert!(matches!(
-            resolve_backend(None, true, true).unwrap(),
-            Backend::Codex | Backend::Claude
-        ));
     }
 }

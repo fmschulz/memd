@@ -358,144 +358,166 @@ mod tests {
     }
 
     #[test]
-    fn rejects_generated_digest_wrapper_tags() {
-        let outcome = classify_write(
-            ChunkType::Summary,
-            "Task digest status generated. Summary: Highlight library for p contains 0 ranked lessons.",
-            &tags(&["task:status:generated", "task:role:highlight_library"]),
-            IngestionMode::Document,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Reject);
-        assert!(outcome.reason.contains("generated digest wrapper"));
-    }
+    fn rejects_wrappers_chatter_oversize_and_downgrades_conversation_progress() {
+        let huge = "a".repeat(MAX_MEMORY_TEXT_BYTES + 1);
+        let cases: &[(_, &str, &[&str], _, _, &str)] = &[
+            (
+                ChunkType::Summary,
+                "Task digest status generated. Summary: Highlight library for p contains 0 ranked lessons.",
+                &["task:status:generated", "task:role:highlight_library"],
+                IngestionMode::Document,
+                AdmissionDecision::Reject,
+                "generated digest wrapper",
+            ),
+            (
+                ChunkType::Summary,
+                "starting to inspect the code",
+                &["kind:progress"],
+                IngestionMode::Document,
+                AdmissionDecision::Reject,
+                "low-signal progress",
+            ),
+            (
+                ChunkType::Summary,
+                "starting to inspect the code",
+                &["kind:progress"],
+                IngestionMode::Conversation,
+                AdmissionDecision::Ephemeral,
+                "short-lived hidden context",
+            ),
+            (
+                ChunkType::Doc,
+                &huge,
+                &["kind:note"],
+                IngestionMode::Document,
+                AdmissionDecision::Reject,
+                "over the",
+            ),
+        ];
 
-    #[test]
-    fn rejects_obvious_progress_chatter() {
-        let outcome = classify_write(
-            ChunkType::Summary,
-            "starting to inspect the code",
-            &tags(&["kind:progress"]),
-            IngestionMode::Document,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Reject);
-        assert!(outcome.reason.contains("low-signal progress"));
-    }
-
-    #[test]
-    fn downgrades_low_signal_conversation_progress_to_ephemeral() {
-        let outcome = classify_write(
-            ChunkType::Summary,
-            "starting to inspect the code",
-            &tags(&["kind:progress"]),
-            IngestionMode::Conversation,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Ephemeral);
-        assert!(outcome.reason.contains("short-lived hidden context"));
-    }
-
-    #[test]
-    fn accepts_progress_with_concrete_validation() {
-        let outcome = classify_write(
-            ChunkType::Summary,
-            "Validation: cargo test -p memd passed after fixing digest idempotence.",
-            &tags(&["kind:progress"]),
-            IngestionMode::Document,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Durable);
+        for &(chunk_type, text, case_tags, mode, ref expected, reason_substr) in cases {
+            let outcome = classify_write(chunk_type, text, &tags(case_tags), mode);
+            assert_eq!(&outcome.decision, expected, "reason={}", outcome.reason);
+            assert!(
+                outcome.reason.contains(reason_substr),
+                "expected {:?} in {:?}",
+                reason_substr,
+                outcome.reason
+            );
+        }
     }
 
     #[test]
     fn accepts_required_durable_categories_with_specific_reasons() {
-        let cases = [
+        let cases: &[(_, &str, &[&str], &str)] = &[
             (
                 ChunkType::Summary,
                 "Decision: keep project aliases explicit. Rationale: silent merging hides scope drift.",
-                vec!["kind:progress"],
+                &["kind:progress"],
                 "decision with rationale",
             ),
             (
                 ChunkType::Summary,
                 "Fix: validate alias project IDs before search.",
-                vec!["kind:progress"],
+                &["kind:progress"],
                 "validated fix",
             ),
             (
                 ChunkType::Summary,
                 "Validation: cargo test -p memd passed after fixing alias lookup.",
-                vec!["kind:progress"],
+                &["kind:progress"],
                 "validated result",
             ),
             (
                 ChunkType::Summary,
                 "Root cause: generated digest wrappers were written as durable summaries.",
-                vec!["kind:progress"],
+                &["kind:progress"],
                 "root-cause failure",
             ),
             (
                 ChunkType::Trace,
                 "Command: cargo test -p memd write_admission -- --nocapture.",
-                vec!["kind:progress"],
+                &["kind:progress"],
                 "command/path/parameter evidence",
             ),
             (
                 ChunkType::Summary,
                 "Path: crates/memd/src/write_admission.rs holds the write-admission classifier.",
-                vec!["kind:progress"],
+                &["kind:progress"],
                 "command/path/parameter evidence",
             ),
             (
                 ChunkType::Summary,
                 "Follow-up: run memory-md useful-top-10 evaluator after Phase 3 rendering changes.",
-                vec!["kind:progress"],
+                &["kind:progress"],
                 "durable follow-up",
             ),
             (
                 ChunkType::Summary,
                 "Observed result from benchmark smoke.",
-                vec!["kind:evidence"],
+                &["kind:evidence"],
                 "evidence tag",
             ),
         ];
 
-        for (chunk_type, text, case_tags, expected_reason) in cases {
-            let outcome = classify_write(
-                chunk_type,
-                text,
-                &case_tags
-                    .iter()
-                    .map(|tag| tag.to_string())
-                    .collect::<Vec<_>>(),
-                IngestionMode::Document,
-            );
+        for &(chunk_type, text, case_tags, expected_reason) in cases {
+            let outcome =
+                classify_write(chunk_type, text, &tags(case_tags), IngestionMode::Document);
             assert_eq!(outcome.decision, AdmissionDecision::Durable, "{text}");
             assert_eq!(outcome.reason, expected_reason, "{text}");
         }
     }
 
     #[test]
-    fn downgrades_high_priority_without_agent_action() {
-        let outcome = classify_write(
+    fn high_priority_requires_agent_action_and_downgrades_otherwise() {
+        let downgraded = classify_write(
             ChunkType::Summary,
             "starting",
             &tags(&["kind:progress", "priority:9"]),
             IngestionMode::Document,
         );
-        // Admitted, not rejected — but downgraded with an in-band
-        // warning naming the verb allowlist.
-        assert_eq!(outcome.decision, AdmissionDecision::Durable);
-        assert!(outcome.reason.contains("downgraded to 7"));
-        let warning = outcome.warning.expect("downgrade warning");
+        assert_eq!(downgraded.decision, AdmissionDecision::Durable);
+        assert!(downgraded.reason.contains("downgraded to 7"));
+        let warning = downgraded.warning.expect("downgrade warning");
         assert!(warning.contains("Agent action"));
         assert!(
             warning.contains("set"),
             "warning lists the allowlist: {warning}"
         );
+
+        let valid_cases: &[(&str, &[&str])] = &[
+            (
+                "Validation: batch size fix passed. Agent action: always set ALPHA_EMBED_BATCH=32 before running the embed worker.",
+                &["kind:finish", "priority:9"],
+            ),
+            (
+                "Validation: cache key fix passed. Agent action: Verify tenant_id and project_id before reusing cached retrieval results.",
+                &["kind:progress", "priority:9"],
+            ),
+            (
+                "Validation: memory quality gate passed. High-priority records mention Agent action: in documentation. Agent action: Write every high-priority durable memory with a concrete action sentence that tells future agents what to verify or reuse.",
+                &["kind:finish", "priority:9"],
+            ),
+            (
+                "Validation: installed skill bundle. Agent action: Verify future agent sessions read the refreshed ~/.agents/skills/memd skill and use memd 0.61.0 before diagnosing memory-quality behavior.",
+                &["kind:finish", "priority:9"],
+            ),
+        ];
+
+        for &(text, case_tags) in valid_cases {
+            let outcome = classify_write(
+                ChunkType::Summary,
+                text,
+                &tags(case_tags),
+                IngestionMode::Document,
+            );
+            assert_eq!(outcome.decision, AdmissionDecision::Durable, "{text}");
+            assert!(outcome.warning.is_none(), "unexpected warning for {text}");
+        }
     }
 
     #[test]
     fn nonfinite_or_garbage_priority_does_not_bypass_the_gate() {
-        // `priority:garbage`/`priority:inf`/`priority:nan` must not count as an
-        // explicit priority and short-circuit a low-signal write to durable.
         for bad in [
             "priority:garbage",
             "priority:inf",
@@ -504,7 +526,7 @@ mod tests {
         ] {
             let outcome = classify_write(
                 ChunkType::Summary,
-                "starting", // low-signal progress chatter
+                "starting",
                 &tags(&["kind:progress", bad]),
                 IngestionMode::Document,
             );
@@ -514,7 +536,7 @@ mod tests {
                 "tag {bad} must not bypass the low-signal gate"
             );
         }
-        // A finite high-priority value is still honoured (downgrade path).
+
         let ok = classify_write(
             ChunkType::Summary,
             "starting",
@@ -525,82 +547,12 @@ mod tests {
     }
 
     #[test]
-    fn oversize_text_is_rejected_before_the_marker_scan() {
-        let huge = "a".repeat(MAX_MEMORY_TEXT_BYTES + 1);
-        let outcome = classify_write(
-            ChunkType::Doc,
-            &huge,
-            &tags(&["kind:note"]),
-            IngestionMode::Document,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Reject);
-        assert!(outcome.reason.contains("over the"));
-    }
-
-    #[test]
-    fn accepts_high_priority_with_expanded_verbs() {
-        // "set"/"pin" were missing from the old 16-verb allowlist and
-        // rejected legitimate lessons in testing.
-        let outcome = classify_write(
-            ChunkType::Summary,
-            "Validation: batch size fix passed. Agent action: always set ALPHA_EMBED_BATCH=32 before running the embed worker.",
-            &tags(&["kind:finish", "priority:9"]),
-            IngestionMode::Document,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Durable);
-        assert!(outcome.warning.is_none());
-    }
-
-    #[test]
     fn downgrade_high_priority_tags_rewrites_only_eight_plus() {
-        let mut tags = vec![
-            "priority:9".to_string(),
-            "importance:8".to_string(),
-            "priority:5".to_string(),
-            "kind:finish".to_string(),
-        ];
-        downgrade_high_priority_tags(&mut tags);
+        let mut t = tags(&["priority:9", "importance:8", "priority:5", "kind:finish"]);
+        downgrade_high_priority_tags(&mut t);
         assert_eq!(
-            tags,
-            vec![
-                "priority:7".to_string(),
-                "importance:7".to_string(),
-                "priority:5".to_string(),
-                "kind:finish".to_string(),
-            ]
+            t,
+            tags(&["priority:7", "importance:7", "priority:5", "kind:finish"])
         );
-    }
-
-    #[test]
-    fn accepts_high_priority_with_agent_action() {
-        let outcome = classify_write(
-            ChunkType::Summary,
-            "Validation: cache key fix passed. Agent action: Verify tenant_id and project_id before reusing cached retrieval results.",
-            &tags(&["kind:progress", "priority:9"]),
-            IngestionMode::Document,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Durable);
-    }
-
-    #[test]
-    fn accepts_high_priority_when_marker_is_explained_before_action() {
-        let outcome = classify_write(
-            ChunkType::Summary,
-            "Validation: memory quality gate passed. High-priority records mention Agent action: in documentation. Agent action: Write every high-priority durable memory with a concrete action sentence that tells future agents what to verify or reuse.",
-            &tags(&["kind:finish", "priority:9"]),
-            IngestionMode::Document,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Durable);
-    }
-
-    #[test]
-    fn accepts_high_priority_action_with_path_punctuation() {
-        let outcome = classify_write(
-            ChunkType::Summary,
-            "Validation: installed skill bundle. Agent action: Verify future agent sessions read the refreshed ~/.agents/skills/memd skill and use memd 0.61.0 before diagnosing memory-quality behavior.",
-            &tags(&["kind:finish", "priority:9"]),
-            IngestionMode::Document,
-        );
-        assert_eq!(outcome.decision, AdmissionDecision::Durable);
     }
 }

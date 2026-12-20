@@ -2001,12 +2001,180 @@ mod tests {
     use tempfile::tempdir;
 
     #[cfg(unix)]
+    static WARM_TIMEOUT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn test_warm_config(data_dir: PathBuf) -> WarmProcessConfig {
+        WarmProcessConfig {
+            data_dir,
+            config_path: None,
+            embedding_model: "all-minilm".to_string(),
+            search_variant: "hybrid-feature".to_string(),
+        }
+    }
+
+    fn add_command(warm: WarmMode) -> CliCommand {
+        CliCommand::Add {
+            tenant_id: Some("t".to_string()),
+            text: "useful durable note".to_string(),
+            chunk_type: ChunkType::Summary,
+            project_id: None,
+            tags: Some(vec!["kind:note".to_string()]),
+            source_uri: None,
+            source_path: None,
+            warm,
+        }
+    }
+
+    fn search_command(include_superseded: bool, warm: WarmMode) -> CliCommand {
+        CliCommand::Search {
+            tenant_id: Some("t".to_string()),
+            query: Some("q".to_string()),
+            query_positional: None,
+            k: 1,
+            project_id: None,
+            task_id: None,
+            thread_id: None,
+            compact: false,
+            dedupe_by_source: false,
+            token_budget: None,
+            mode: CliQueryMode::Generic,
+            no_text: false,
+            include_artifact: false,
+            include_superseded,
+            format: ExportFormat::Json,
+            output: None,
+            reranker: SearchReranker::None,
+            reranker_model: "model".to_string(),
+            reranker_device: "cpu".to_string(),
+            reranker_batch_size: 1,
+            reranker_timeout_seconds: 1,
+            reranker_python: "python3".to_string(),
+            warm,
+        }
+    }
+
+    fn batch_command(stream: bool, warm: WarmMode) -> CliCommand {
+        CliCommand::Batch {
+            jsonl: None,
+            stream,
+            continue_on_error: false,
+            output: None,
+            warm,
+        }
+    }
+
+    fn client_call(thread_id: &str) -> CliCommand {
+        let context = crate::task_memory::ExecutionContext {
+            harness: Some("codex".to_string()),
+            native_thread_id: Some(thread_id.to_string()),
+            observed_at_ms: 42,
+            ..Default::default()
+        };
+        let arguments = crate::cli::enrich_operation_arguments(
+            "artifact.create",
+            json!({"artifact_kind": "evidence"}),
+            &context,
+        )
+        .unwrap();
+        CliCommand::Call {
+            tool: "artifact.create".to_string(),
+            json: Some(serde_json::to_string(&arguments).unwrap()),
+            input: None,
+            output: None,
+            warm: WarmMode::Auto,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn serve_ping_then(socket: PathBuf, hang: bool) {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+
+        if let Some(parent) = socket.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            match serde_json::from_slice::<WarmWireRequest>(&bytes).unwrap() {
+                WarmWireRequest::Ping => {
+                    let response = WarmWireResponse::ok_result(warm_worker_identity(
+                        &socket,
+                        None,
+                        "all-minilm",
+                        "hybrid-feature",
+                    ));
+                    assert!(write_warm_response(&mut stream, response).await);
+                }
+                WarmWireRequest::Command { .. } => {
+                    if hang {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else {
+                        let response = WarmWireResponse::for_command_error(&MemdError::IndexBusy {
+                            reason: "test repair holds the index lock".to_string(),
+                        });
+                        assert!(write_warm_response(&mut stream, response).await);
+                    }
+                }
+                other => panic!("unexpected warm request in test: {other:?}"),
+            }
+        }
+    }
+
     #[test]
-    fn ops_regression_pid_liveness_is_portable() {
-        assert!(warm_pid_is_running(std::process::id()));
-        assert!(warm_pid_is_live_memd(std::process::id()));
-        assert!(!warm_pid_is_running(0));
-        assert!(!warm_pid_is_running(u32::MAX));
+    fn pid_liveness_ownership_worker_counting_and_legacy_sockets() {
+        #[cfg(unix)]
+        {
+            assert!(warm_pid_is_running(std::process::id()));
+            assert!(warm_pid_is_live_memd(std::process::id()));
+            assert!(!warm_pid_is_running(0));
+            assert!(!warm_pid_is_running(u32::MAX));
+        }
+
+        // PID ownership tracks published memd.pid.
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("warm").join("memd.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        assert!(!warm_worker_still_owns(&socket, 1234));
+        std::fs::write(warm_pid_path_for_socket(&socket), "1234\n").unwrap();
+        assert!(warm_worker_still_owns(&socket, 1234));
+        std::fs::write(warm_pid_path_for_socket(&socket), "5678\n").unwrap();
+        assert!(!warm_worker_still_owns(&socket, 1234));
+
+        // Legacy warm sockets exclude canonical dir.
+        let data_dir = dir.path().join("data");
+        let canonical = warm_socket_path_for_data_dir(&data_dir);
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        std::fs::write(&canonical, b"").unwrap();
+        let legacy = data_dir
+            .join("warm")
+            .join("legacyhash16char")
+            .join("memd.sock");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"").unwrap();
+        assert_eq!(legacy_warm_sockets(&data_dir), vec![legacy]);
+
+        #[cfg(target_os = "linux")]
+        {
+            let count_dir = tempdir().unwrap();
+            let root = count_dir.path();
+            let live_sub = root.join("live");
+            std::fs::create_dir_all(&live_sub).unwrap();
+            std::fs::write(
+                live_sub.join("memd.pid"),
+                format!("{}\n", std::process::id()),
+            )
+            .unwrap();
+            let dead_sub = root.join("dead");
+            std::fs::create_dir_all(&dead_sub).unwrap();
+            std::fs::write(dead_sub.join("memd.pid"), "4000000000\n").unwrap();
+            std::fs::create_dir_all(root.join("empty")).unwrap();
+            assert_eq!(count_live_workers_under(root), 1);
+        }
     }
 
     #[cfg(unix)]
@@ -2037,8 +2205,6 @@ mod tests {
             );
         }
     }
-
-    static WARM_TIMEOUT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[cfg(unix)]
     #[tokio::test]
@@ -2108,22 +2274,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn audit_socket_directory_is_private_and_rejects_symlinks() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = tempdir().unwrap();
-        let private = dir.path().join("private");
-        ensure_private_warm_directory(&private).unwrap();
-        assert_eq!(
-            std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        let alias = dir.path().join("alias");
-        symlink(&private, &alias).unwrap();
-        assert!(ensure_private_warm_directory(&alias).is_err());
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn audit_start_waits_for_live_worker_past_thirty_seconds() {
         let _guard = WARM_TIMEOUT_ENV_LOCK.lock().await;
@@ -2156,6 +2306,41 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn audit_socket_directory_privacy_symlinks_and_long_path_root() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempdir().unwrap();
+        let private = dir.path().join("private");
+        ensure_private_warm_directory(&private).unwrap();
+        assert_eq!(
+            std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let alias = dir.path().join("alias");
+        symlink(&private, &alias).unwrap();
+        assert!(ensure_private_warm_directory(&alias).is_err());
+
+        // Long data_dir uses private user-scoped root instead of shared /tmp/memd-warm.
+        let path = warm_socket_path_for_data_dir(&PathBuf::from(format!("/{}", "long".repeat(40))));
+        assert!(
+            !path.starts_with(std::env::temp_dir().join("memd-warm")),
+            "{path:?}"
+        );
+        let root = path.parent().unwrap().parent().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            assert!(root.starts_with(runtime));
+        } else {
+            assert!(root
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&uid.to_string()));
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn audit_long_commands_outlive_short_request_timeout() {
         use tokio::io::AsyncReadExt;
@@ -2178,7 +2363,6 @@ mod tests {
                 .await;
             }
         });
-        // Batch and arbitrary operations may contain maintenance work too.
         let commands = [
             WarmWireCommand::Consolidate {
                 tenant_id: Some("t".into()),
@@ -2224,143 +2408,22 @@ mod tests {
         assert!(results.iter().all(Result::is_ok), "{results:?}");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn audit_long_socket_path_uses_private_user_root() {
-        let path = warm_socket_path_for_data_dir(&PathBuf::from(format!("/{}", "long".repeat(40))));
-        assert!(
-            !path.starts_with(std::env::temp_dir().join("memd-warm")),
-            "{path:?}"
-        );
-        // The private root contains a per-store hash and the socket.
-        let root = path.parent().unwrap().parent().unwrap();
-        let uid = unsafe { libc::geteuid() };
-        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-            assert!(root.starts_with(runtime));
-        } else {
-            assert!(root
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains(&uid.to_string()));
-        }
-    }
-
-    fn test_warm_config(data_dir: PathBuf) -> WarmProcessConfig {
-        WarmProcessConfig {
-            data_dir,
-            config_path: None,
-            embedding_model: "all-minilm".to_string(),
-            search_variant: "hybrid-feature".to_string(),
-        }
-    }
-
-    fn add_command(warm: WarmMode) -> CliCommand {
-        CliCommand::Add {
-            tenant_id: Some("t".to_string()),
-            text: "useful durable note".to_string(),
-            chunk_type: ChunkType::Summary,
-            project_id: None,
-            tags: Some(vec!["kind:note".to_string()]),
-            source_uri: None,
-            source_path: None,
-            warm,
-        }
-    }
-
-    #[cfg(unix)]
-    async fn serve_ping_then_hang_on_command(socket: PathBuf) {
-        use tokio::io::AsyncReadExt;
-        use tokio::net::UnixListener;
-
-        if let Some(parent) = socket.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
-
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            stream.read_to_end(&mut bytes).await.unwrap();
-            match serde_json::from_slice::<WarmWireRequest>(&bytes).unwrap() {
-                WarmWireRequest::Ping => {
-                    let response = WarmWireResponse::ok_result(warm_worker_identity(
-                        &socket,
-                        None,
-                        "all-minilm",
-                        "hybrid-feature",
-                    ));
-                    assert!(write_warm_response(&mut stream, response).await);
-                }
-                WarmWireRequest::Command { .. } => {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-                other => panic!("unexpected warm request in test: {other:?}"),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    async fn serve_ping_then_busy_on_command(socket: PathBuf) {
-        use tokio::io::AsyncReadExt;
-        use tokio::net::UnixListener;
-
-        if let Some(parent) = socket.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
-
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            stream.read_to_end(&mut bytes).await.unwrap();
-            match serde_json::from_slice::<WarmWireRequest>(&bytes).unwrap() {
-                WarmWireRequest::Ping => {
-                    let response = WarmWireResponse::ok_result(warm_worker_identity(
-                        &socket,
-                        None,
-                        "all-minilm",
-                        "hybrid-feature",
-                    ));
-                    assert!(write_warm_response(&mut stream, response).await);
-                }
-                WarmWireRequest::Command { .. } => {
-                    let response = WarmWireResponse::for_command_error(&MemdError::IndexBusy {
-                        reason: "test repair holds the index lock".to_string(),
-                    });
-                    assert!(write_warm_response(&mut stream, response).await);
-                }
-                other => panic!("unexpected warm request in test: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn warm_wire_response_busy_field_is_wire_compatible() {
-        // Responses from workers that predate the field deserialize busy=false.
+    fn wire_response_busy_compatibility_and_error_classification() {
         let legacy: WarmWireResponse =
             serde_json::from_str(r#"{"ok":false,"error":"boom"}"#).unwrap();
         assert!(!legacy.busy);
 
-        // Busy replies round-trip, and non-busy errors omit the field so old
-        // clients see the exact shape they always did.
         let busy_json = serde_json::to_string(&WarmWireResponse::busy_error("busy")).unwrap();
         assert!(busy_json.contains("\"busy\":true"));
         let plain_json = serde_json::to_string(&WarmWireResponse::error("boom")).unwrap();
         assert!(!plain_json.contains("busy"));
-    }
 
-    #[test]
-    fn command_errors_classify_busy_by_marker() {
         let busy = WarmWireResponse::for_command_error(&MemdError::IndexBusy {
             reason: "repair in flight".to_string(),
         });
-        assert!(busy.busy);
-        assert!(!busy.ok);
+        assert!(busy.busy && !busy.ok);
 
-        // The marker survives a stringly re-wrap by an intermediate layer.
         let wrapped = WarmWireResponse::for_command_error(&MemdError::ProtocolError(format!(
             "command failed: {}",
             MemdError::IndexBusy {
@@ -2374,9 +2437,31 @@ mod tests {
         assert!(!plain.busy);
     }
 
+    #[test]
+    fn env_parsers_idle_timeout_and_max_workers() {
+        assert_eq!(
+            parse_idle_timeout_secs(None),
+            Some(Duration::from_secs(DEFAULT_WARM_IDLE_TIMEOUT_SECS))
+        );
+        assert_eq!(parse_idle_timeout_secs(Some("0")), None);
+        assert_eq!(
+            parse_idle_timeout_secs(Some("garbage")),
+            Some(Duration::from_secs(DEFAULT_WARM_IDLE_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            parse_idle_timeout_secs(Some(" 42 ")),
+            Some(Duration::from_secs(42))
+        );
+
+        assert_eq!(parse_max_workers(None), DEFAULT_WARM_MAX_WORKERS);
+        assert_eq!(parse_max_workers(Some("0")), DEFAULT_WARM_MAX_WORKERS);
+        assert_eq!(parse_max_workers(Some("garbage")), DEFAULT_WARM_MAX_WORKERS);
+        assert_eq!(parse_max_workers(Some(" 8 ")), 8);
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
-    async fn auto_command_skips_the_worker_start_in_an_unwritable_data_dir() {
+    async fn auto_command_skips_worker_start_in_unwritable_data_dir() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempdir().unwrap();
@@ -2391,7 +2476,6 @@ mod tests {
         std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         if unwritable {
-            // Cold fallback, and no start attempt that would create `warm/`.
             assert!(!result.unwrap());
             assert!(!created_warm_dir);
         }
@@ -2399,338 +2483,106 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
-    async fn auto_read_only_command_busy_falls_back_instantly() {
+    async fn auto_busy_fallback_for_reads_and_error_for_writes() {
+        // Read-only command falls back instantly on IndexBusy.
         let dir = tempdir().unwrap();
         let config = test_warm_config(dir.path().join("data"));
-        let socket = warm_socket_path(&config);
-        let server = tokio::spawn(serve_ping_then_busy_on_command(socket));
-
+        let server = tokio::spawn(serve_ping_then(warm_socket_path(&config), false));
         let start = Instant::now();
-        let result = try_run_warm_client(&config, &search_command(false, WarmMode::Auto))
+        let read_res = try_run_warm_client(&config, &search_command(false, WarmMode::Auto))
             .await
             .unwrap();
         let elapsed = start.elapsed();
-
         server.abort();
-        // Cold fallback requested (Ok(false)) without waiting out any
-        // client timeout — the busy reply itself is immediate.
-        assert!(!result);
+        assert!(!read_res);
         assert!(
             elapsed < Duration::from_secs(5),
             "busy fallback must not wait for timeouts, took {elapsed:?}"
+        );
+
+        // Write command surfaces a clear IndexBusy error instead of silently retrying.
+        let dir2 = tempdir().unwrap();
+        let config2 = test_warm_config(dir2.path().join("data"));
+        let server2 = tokio::spawn(serve_ping_then(warm_socket_path(&config2), false));
+        let err = try_run_warm_client(&config2, &add_command(WarmMode::Auto))
+            .await
+            .unwrap_err();
+        server2.abort();
+        assert!(
+            MemdError::message_indicates_index_busy(&err.to_string()),
+            "write busy error must carry the busy marker: {err}"
         );
     }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
-    async fn auto_write_command_busy_surfaces_clear_error() {
+    async fn auto_timeout_fallback_for_reads_and_error_for_writes() {
+        let _guard = WARM_TIMEOUT_ENV_LOCK.lock().await;
+        std::env::set_var("MEMD_WARM_CLIENT_TIMEOUT_MS", "50");
+
+        // Read-only timeout falls back to cold path.
         let dir = tempdir().unwrap();
         let config = test_warm_config(dir.path().join("data"));
-        let socket = warm_socket_path(&config);
-        let server = tokio::spawn(serve_ping_then_busy_on_command(socket));
+        let server = tokio::spawn(serve_ping_then(warm_socket_path(&config), true));
+        let read_res = try_run_warm_client(&config, &search_command(false, WarmMode::Auto))
+            .await
+            .unwrap();
+        server.abort();
+        assert!(!read_res);
 
-        let error = try_run_warm_client(&config, &add_command(WarmMode::Auto))
+        // Write timeout does NOT retry cold path.
+        let dir2 = tempdir().unwrap();
+        let config2 = test_warm_config(dir2.path().join("data"));
+        let server2 = tokio::spawn(serve_ping_then(warm_socket_path(&config2), true));
+        let err = try_run_warm_client(&config2, &add_command(WarmMode::Auto))
             .await
             .unwrap_err();
+        server2.abort();
+        std::env::remove_var("MEMD_WARM_CLIENT_TIMEOUT_MS");
 
-        server.abort();
-        let message = error.to_string();
+        let message = err.to_string();
         assert!(
-            MemdError::message_indicates_index_busy(&message),
-            "write busy error must carry the busy marker: {message}"
+            message.contains("write command") && message.contains("may still complete"),
+            "{message}"
         );
     }
 
     #[test]
-    fn parse_idle_timeout_defaults_and_disables() {
-        assert_eq!(
-            parse_idle_timeout_secs(None),
-            Some(Duration::from_secs(DEFAULT_WARM_IDLE_TIMEOUT_SECS))
-        );
-        assert_eq!(parse_idle_timeout_secs(Some("0")), None);
-        assert_eq!(
-            parse_idle_timeout_secs(Some("garbage")),
-            Some(Duration::from_secs(DEFAULT_WARM_IDLE_TIMEOUT_SECS))
-        );
-        assert_eq!(
-            parse_idle_timeout_secs(Some(" 42 ")),
-            Some(Duration::from_secs(42))
-        );
-    }
+    fn worker_identity_and_config_validation_and_replacement() {
+        // Legacy ping payload missing version/protocol fails as incompatible.
+        let legacy = json!({"pid": 1234, "socket": "/tmp/memd.sock"});
+        assert!(validate_warm_worker_identity(&legacy)
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible"));
 
-    #[test]
-    fn parse_max_workers_defaults_and_floors() {
-        assert_eq!(parse_max_workers(None), DEFAULT_WARM_MAX_WORKERS);
-        // `0` must NOT disable the cap (the idle-timeout footgun).
-        assert_eq!(parse_max_workers(Some("0")), DEFAULT_WARM_MAX_WORKERS);
-        assert_eq!(parse_max_workers(Some("garbage")), DEFAULT_WARM_MAX_WORKERS);
-        assert_eq!(parse_max_workers(Some(" 8 ")), 8);
-    }
-
-    #[test]
-    fn warm_worker_still_owns_matches_published_pid() {
-        let dir = tempdir().unwrap();
-        let socket = dir.path().join("warm").join("memd.sock");
-        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        // No pid file yet → not owner.
-        assert!(!warm_worker_still_owns(&socket, 1234));
-        // Pid file names us → owner.
-        std::fs::write(warm_pid_path_for_socket(&socket), "1234\n").unwrap();
-        assert!(warm_worker_still_owns(&socket, 1234));
-        // Replaced by a newer instance → no longer owner (drives orphan evict).
-        std::fs::write(warm_pid_path_for_socket(&socket), "5678\n").unwrap();
-        assert!(!warm_worker_still_owns(&socket, 1234));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn count_live_workers_under_counts_live_and_skips_dead() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        // Live: our own pid (its /proc entry exists).
-        let live_sub = root.join("live");
-        std::fs::create_dir_all(&live_sub).unwrap();
-        std::fs::write(
-            live_sub.join("memd.pid"),
-            format!("{}\n", std::process::id()),
-        )
-        .unwrap();
-        // Dead: a pid that cannot be running.
-        let dead_sub = root.join("dead");
-        std::fs::create_dir_all(&dead_sub).unwrap();
-        std::fs::write(dead_sub.join("memd.pid"), "4000000000\n").unwrap();
-        // A subdir with no pid file is ignored.
-        std::fs::create_dir_all(root.join("empty")).unwrap();
-        assert_eq!(count_live_workers_under(root), 1);
-    }
-
-    #[test]
-    fn legacy_warm_sockets_excludes_canonical_dir() {
-        let dir = tempdir().unwrap();
-        let data_dir = dir.path().join("data");
-        let canonical = warm_socket_path_for_data_dir(&data_dir);
-        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
-        std::fs::write(&canonical, b"").unwrap();
-        let legacy = data_dir
-            .join("warm")
-            .join("legacyhash16char")
-            .join("memd.sock");
-        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        std::fs::write(&legacy, b"").unwrap();
-
-        let found = legacy_warm_sockets(&data_dir);
-        assert_eq!(found, vec![legacy]);
-    }
-
-    fn search_command(include_superseded: bool, warm: WarmMode) -> CliCommand {
-        CliCommand::Search {
-            tenant_id: Some("t".to_string()),
-            query: Some("q".to_string()),
-            query_positional: None,
-            k: 1,
-            project_id: None,
-            task_id: None,
-            thread_id: None,
-            compact: false,
-            dedupe_by_source: false,
-            token_budget: None,
-            mode: CliQueryMode::Generic,
-            no_text: false,
-            include_artifact: false,
-            include_superseded,
-            format: ExportFormat::Json,
-            output: None,
-            reranker: SearchReranker::None,
-            reranker_model: "model".to_string(),
-            reranker_device: "cpu".to_string(),
-            reranker_batch_size: 1,
-            reranker_timeout_seconds: 1,
-            reranker_python: "python3".to_string(),
-            warm,
-        }
-    }
-
-    fn batch_command(stream: bool, warm: WarmMode) -> CliCommand {
-        CliCommand::Batch {
-            jsonl: None,
-            stream,
-            continue_on_error: false,
-            output: None,
-            warm,
-        }
-    }
-
-    fn client_call(thread_id: &str) -> CliCommand {
-        let context = crate::task_memory::ExecutionContext {
-            harness: Some("codex".to_string()),
-            native_thread_id: Some(thread_id.to_string()),
-            observed_at_ms: 42,
-            ..Default::default()
-        };
-        let arguments = crate::cli::enrich_operation_arguments(
-            "artifact.create",
-            json!({"artifact_kind": "evidence"}),
-            &context,
-        )
-        .unwrap();
-        CliCommand::Call {
-            tool: "artifact.create".to_string(),
-            json: Some(serde_json::to_string(&arguments).unwrap()),
-            input: None,
-            output: None,
-            warm: WarmMode::Auto,
-        }
-    }
-
-    #[test]
-    fn warm_wire_keeps_each_calling_clients_native_thread() {
-        let first = warm_wire_command_from_cli(&client_call("thread-a"))
-            .unwrap()
-            .unwrap()
-            .0;
-        let second = warm_wire_command_from_cli(&client_call("thread-b"))
-            .unwrap()
-            .unwrap()
-            .0;
-
-        let WarmWireCommand::Call {
-            arguments: first, ..
-        } = first
-        else {
-            panic!("expected call wire command");
-        };
-        let WarmWireCommand::Call {
-            arguments: second, ..
-        } = second
-        else {
-            panic!("expected call wire command");
-        };
-        assert_eq!(
-            first["provenance"]["execution"]["native_thread_id"],
-            "thread-a"
-        );
-        assert_eq!(
-            second["provenance"]["execution"]["native_thread_id"],
-            "thread-b"
-        );
-    }
-
-    #[test]
-    fn warm_routed_store_access_matches_timeout_retry_safety() {
-        let read_only = vec![
-            search_command(false, WarmMode::Auto),
-            CliCommand::AgentContext {
-                tenant_id: Some("t".to_string()),
-                project_id: None,
-                task_id: None,
-                thread_id: None,
-                query: vec!["q".to_string()],
-                k: 1,
-                token_budget: 100,
-                mode: CliQueryMode::Generic,
-                no_text: false,
-                include_artifact: false,
-                format: ExportFormat::Json,
-                output: None,
-                log_dir: None,
-                warm: WarmMode::Auto,
-            },
-            CliCommand::Report {
-                tenant_id: Some("t".to_string()),
-                project_id: Some("p".to_string()),
-                since: "24h".to_string(),
-                format: ReportFormat::Json,
-                strict: true,
-                top: 5,
-                output: None,
-                warm: WarmMode::Auto,
-            },
-        ];
-
-        for command in read_only {
-            assert_eq!(command.store_access(), StoreAccess::ReadOnly);
-        }
-
-        let writers = vec![
-            add_command(WarmMode::Auto),
-            CliCommand::Delete {
-                tenant_id: Some("t".to_string()),
-                chunk_id: "019e6d12-c1a7-7330-8bd8-4c9cdb45bc3c".to_string(),
-                warm: WarmMode::Auto,
-            },
-            CliCommand::ImportOmf {
-                tenant_id: Some("t".to_string()),
-                input: Some(PathBuf::from("input.json")),
-                include_archived: true,
-                fuzzy_threshold: None,
-                dry_run: false,
-                warm: WarmMode::Auto,
-            },
-            CliCommand::Purge {
-                tenant_id: "t".to_string(),
-                project_id: Some("p".to_string()),
-                older_than_days: 30,
-                limit: 100,
-                include_unreadable_active: true,
-                archive: None,
-                apply: false,
-                vacuum_metadata: false,
-                rewrite_segments: false,
-                warm: WarmMode::Auto,
-            },
-            CliCommand::Consolidate {
-                tenant_id: Some("t".to_string()),
-                project_id: Some("p".to_string()),
-                project_dir: PathBuf::from("/tmp/project"),
-                max_region: 50,
-                dry_run: true,
-                background: false,
-                force: false,
-                promote: false,
-                legacy_immediate: false,
-                warm: WarmMode::Auto,
-            },
-            CliCommand::Call {
-                tool: "memory.search".to_string(),
-                json: Some("{}".to_string()),
-                input: None,
-                output: None,
-                warm: WarmMode::Auto,
-            },
-            batch_command(false, WarmMode::Auto),
-        ];
-
-        for command in writers {
-            assert_eq!(command.store_access(), StoreAccess::Writer);
-        }
-    }
-
-    #[test]
-    fn warm_worker_identity_validation_rejects_legacy_ping_payload() {
-        let legacy = json!({
+        // Mismatched version/protocol produces typed IncompatibleWarmWorker needing replacement.
+        let old = json!({
             "pid": 1234,
             "socket": "/tmp/memd.sock",
+            "memd_version": "0.0.1",
+            "warm_wire_protocol": "1",
         });
+        let err = validate_warm_worker_identity(&old).unwrap_err();
+        assert!(matches!(
+            &err,
+            MemdError::IncompatibleWarmWorker {
+                worker_version,
+                worker_protocol,
+                ..
+            } if worker_version == "0.0.1" && worker_protocol == "1"
+        ));
+        assert!(warm_worker_needs_replacement(&err));
 
-        let err = validate_warm_worker_identity(&legacy).unwrap_err();
-        assert!(err.to_string().contains("incompatible"));
-    }
-
-    #[test]
-    fn warm_worker_identity_validation_accepts_current_payload() {
-        let payload = warm_worker_identity(
+        // Current payload (with and without RYW probe stats) validates cleanly.
+        let current = warm_worker_identity(
             Path::new("/tmp/memd.sock"),
             None,
             "all-minilm",
             "hybrid-feature",
         );
-
-        validate_warm_worker_identity(&payload).unwrap();
-    }
-
-    #[test]
-    fn warm_worker_identity_includes_probe_stats_when_available() {
-        let payload = warm_worker_identity(
+        validate_warm_worker_identity(&current).unwrap();
+        let with_probe = warm_worker_identity(
             Path::new("/tmp/memd.sock"),
             Some(crate::store::RywProbeStats {
                 checks: 3,
@@ -2741,100 +2593,63 @@ mod tests {
             "all-minilm",
             "hybrid-feature",
         );
-
         assert_eq!(
-            payload.pointer("/ryw_probe/checks").and_then(Value::as_u64),
+            with_probe
+                .pointer("/ryw_probe/checks")
+                .and_then(Value::as_u64),
             Some(3)
         );
         assert_eq!(
-            payload
+            with_probe
                 .pointer("/ryw_probe/external_detected")
                 .and_then(Value::as_u64),
             Some(1)
         );
         assert_eq!(
-            payload
+            with_probe
                 .pointer("/ryw_probe/repairs")
                 .and_then(Value::as_u64),
             Some(1)
         );
-        validate_warm_worker_identity(&payload).unwrap();
-    }
+        validate_warm_worker_identity(&with_probe).unwrap();
 
-    #[test]
-    fn incompatible_identity_is_typed_and_needs_replacement() {
-        let payload = json!({
-            "pid": 1234,
-            "socket": "/tmp/memd.sock",
-            "memd_version": "0.0.1",
-            "warm_wire_protocol": "1",
-        });
-
-        let err = validate_warm_worker_identity(&payload).unwrap_err();
-        assert!(matches!(
-            &err,
-            MemdError::IncompatibleWarmWorker {
-                worker_version,
-                worker_protocol,
-                ..
-            } if worker_version == "0.0.1" && worker_protocol == "1"
-        ));
-        assert!(warm_worker_needs_replacement(&err));
-    }
-
-    #[test]
-    fn warm_worker_config_mismatch_is_detected_and_needs_replacement() {
-        // test_warm_config requests model=all-minilm, variant=hybrid-feature.
-        let config = test_warm_config(PathBuf::from("/tmp/warm-cfg-test"));
-
-        // A worker serving the same model/variant validates cleanly.
-        let matching = warm_worker_identity(
-            Path::new("/tmp/memd.sock"),
-            None,
-            "all-minilm",
-            "hybrid-feature",
-        );
-        validate_warm_worker_config(&matching, &config).unwrap();
-
-        // A bge/dense-only worker answering an all-minilm request is a
-        // respawn-triggering mismatch.
+        // Config mismatch (model or search_variant, including same-dim bge-small vs all-minilm).
+        let minilm_cfg = test_warm_config(PathBuf::from("/tmp/warm-cfg-test"));
+        validate_warm_worker_config(&current, &minilm_cfg).unwrap();
         let bge = warm_worker_identity(Path::new("/tmp/memd.sock"), None, "bge-base", "dense-only");
-        let err = validate_warm_worker_config(&bge, &config).unwrap_err();
+        let bge_err = validate_warm_worker_config(&bge, &minilm_cfg).unwrap_err();
         assert!(matches!(
-            &err,
+            &bge_err,
             MemdError::WarmWorkerConfigMismatch { worker_model, .. } if worker_model == "bge-base"
         ));
-        assert!(warm_worker_needs_replacement(&err));
-    }
+        assert!(warm_worker_needs_replacement(&bge_err));
 
-    #[test]
-    fn bge_small_client_rejects_same_dimension_minilm_worker() {
-        let mut config = test_warm_config(PathBuf::from("/tmp/warm-small-test"));
-        config.embedding_model = "bge-small".into();
-        let payload = warm_worker_identity(
-            Path::new("/tmp/memd.sock"),
-            None,
-            "all-minilm",
-            "hybrid-feature",
-        );
-        let error = validate_warm_worker_config(&payload, &config).unwrap_err();
-        assert!(
-            matches!(&error, MemdError::WarmWorkerConfigMismatch { worker_model, cli_model, .. } if worker_model == "all-minilm" && cli_model == "bge-small")
-        );
-        assert!(warm_worker_needs_replacement(&error));
-        let matching = warm_worker_identity(
-            Path::new("/tmp/memd.sock"),
-            None,
-            "bge-small",
-            "hybrid-feature",
-        );
-        validate_warm_worker_config(&matching, &config).unwrap();
-    }
+        let mut small_cfg = test_warm_config(PathBuf::from("/tmp/warm-small-test"));
+        small_cfg.embedding_model = "bge-small".into();
+        let small_err = validate_warm_worker_config(&current, &small_cfg).unwrap_err();
+        assert!(matches!(
+            &small_err,
+            MemdError::WarmWorkerConfigMismatch {
+                worker_model,
+                cli_model,
+                ..
+            } if worker_model == "all-minilm" && cli_model == "bge-small"
+        ));
+        assert!(warm_worker_needs_replacement(&small_err));
+        validate_warm_worker_config(
+            &warm_worker_identity(
+                Path::new("/tmp/memd.sock"),
+                None,
+                "bge-small",
+                "hybrid-feature",
+            ),
+            &small_cfg,
+        )
+        .unwrap();
 
-    #[test]
-    fn warm_worker_replacement_predicate_rejects_other_errors() {
+        // Non-mismatch errors do not trigger worker replacement.
         assert!(!warm_worker_needs_replacement(&MemdError::ProtocolError(
-            "x".to_string()
+            "x".into()
         )));
         assert!(!warm_worker_needs_replacement(&MemdError::IoError(
             std::io::Error::other("x")
@@ -2842,7 +2657,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_wire_request_command_variants_round_trip_through_json() {
+    fn wire_request_command_variants_round_trip_through_json() {
         let reranker = SearchRerankerOptions {
             reranker: SearchReranker::None,
             model: "model".to_string(),
@@ -2866,7 +2681,7 @@ mod tests {
                 no_text: false,
                 include_artifact: true,
                 format: ExportFormat::Json,
-                reranker: reranker.clone(),
+                reranker,
             },
             WarmWireCommand::AgentContext {
                 tenant_id: "t".to_string(),
@@ -2954,189 +2769,23 @@ mod tests {
     }
 
     #[test]
-    fn warm_routable_agrees_with_wire_mapping_for_representative_commands() {
-        let add = CliCommand::Add {
-            tenant_id: Some("t".to_string()),
-            text: "useful durable note".to_string(),
-            chunk_type: ChunkType::Summary,
-            project_id: None,
-            tags: Some(vec!["kind:note".to_string()]),
-            source_uri: None,
-            source_path: None,
-            warm: WarmMode::Auto,
-        };
-        assert_eq!(
-            warm_routable(&add),
-            warm_wire_command_from_cli(&add).unwrap().is_some()
-        );
-
-        let report = CliCommand::Report {
-            tenant_id: Some("t".to_string()),
-            project_id: Some("p".to_string()),
-            since: "24h".to_string(),
-            format: ReportFormat::Json,
-            strict: true,
-            top: 5,
-            output: None,
-            warm: WarmMode::Auto,
-        };
-        assert_eq!(
-            warm_routable(&report),
-            warm_wire_command_from_cli(&report).unwrap().is_some()
-        );
-
-        let batch_stream = CliCommand::Batch {
-            jsonl: None,
-            stream: true,
-            continue_on_error: false,
-            output: None,
-            warm: WarmMode::Auto,
-        };
-        assert_eq!(
-            warm_routable(&batch_stream),
-            warm_wire_command_from_cli(&batch_stream).unwrap().is_some()
-        );
-
-        let superseded_search = CliCommand::Search {
-            tenant_id: Some("t".to_string()),
-            query: Some("q".to_string()),
-            query_positional: None,
-            k: 1,
-            project_id: None,
-            task_id: None,
-            thread_id: None,
-            compact: false,
-            dedupe_by_source: false,
-            token_budget: None,
-            mode: CliQueryMode::Generic,
-            no_text: false,
-            include_artifact: false,
-            include_superseded: true,
-            format: ExportFormat::Json,
-            output: None,
-            reranker: SearchReranker::None,
-            reranker_model: "model".to_string(),
-            reranker_device: "cpu".to_string(),
-            reranker_batch_size: 1,
-            reranker_timeout_seconds: 1,
-            reranker_python: "python3".to_string(),
-            warm: WarmMode::Auto,
-        };
-        assert_eq!(
-            warm_routable(&superseded_search),
-            warm_wire_command_from_cli(&superseded_search)
+    fn routing_store_access_log_names_and_thread_preservation() {
+        // 1. Each client call preserves its own native_thread_id across wire translation.
+        for expected in ["thread-a", "thread-b"] {
+            let wire = warm_wire_command_from_cli(&client_call(expected))
                 .unwrap()
-                .is_some()
-        );
-
-        let get = CliCommand::Get {
-            tenant_id: Some("t".to_string()),
-            chunk_id: Some("019e6d12-c1a7-7330-8bd8-4c9cdb45bc3c".to_string()),
-            chunk_id_positional: None,
-        };
-        assert!(get.warm_mode().is_none());
-        assert_eq!(
-            warm_routable(&get),
-            warm_wire_command_from_cli(&get).unwrap().is_some()
-        );
-
-        let stdin_import = CliCommand::ImportOmf {
-            tenant_id: Some("t".to_string()),
-            input: None,
-            include_archived: true,
-            fuzzy_threshold: None,
-            dry_run: true,
-            warm: WarmMode::Auto,
-        };
-        assert!(warm_routable(&stdin_import));
-    }
-
-    #[tokio::test]
-    async fn required_warm_rejects_search_include_superseded_before_worker_start() {
-        let dir = tempdir().unwrap();
-        let config = test_warm_config(dir.path().join("data"));
-        let cmd = search_command(true, WarmMode::Required);
-
-        let err = try_run_warm_client(&config, &cmd).await.unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("include-superseded"));
-        assert!(message.contains("--warm"));
-    }
-
-    #[tokio::test]
-    async fn required_warm_rejects_streaming_batch_before_worker_start() {
-        let dir = tempdir().unwrap();
-        let config = test_warm_config(dir.path().join("data"));
-        let cmd = batch_command(true, WarmMode::Required);
-
-        let err = try_run_warm_client(&config, &cmd).await.unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("stream"));
-        assert!(message.contains("--warm"));
-    }
-
-    #[tokio::test]
-    async fn auto_warm_preserves_local_fallback_for_unroutable_variants() {
-        let dir = tempdir().unwrap();
-        let config = test_warm_config(dir.path().join("data"));
-
-        assert!(
-            !try_run_warm_client(&config, &search_command(true, WarmMode::Auto))
-                .await
                 .unwrap()
-        );
-        assert!(
-            !try_run_warm_client(&config, &batch_command(true, WarmMode::Auto))
-                .await
-                .unwrap()
-        );
-    }
+                .0;
+            let WarmWireCommand::Call { arguments, .. } = wire else {
+                panic!("expected call wire command");
+            };
+            assert_eq!(
+                arguments["provenance"]["execution"]["native_thread_id"],
+                expected
+            );
+        }
 
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn auto_read_only_command_timeout_falls_back_to_cold_path() {
-        let _guard = WARM_TIMEOUT_ENV_LOCK.lock().await;
-        std::env::set_var("MEMD_WARM_CLIENT_TIMEOUT_MS", "50");
-        let dir = tempdir().unwrap();
-        let config = test_warm_config(dir.path().join("data"));
-        let socket = warm_socket_path(&config);
-        let server = tokio::spawn(serve_ping_then_hang_on_command(socket));
-
-        let result = try_run_warm_client(&config, &search_command(false, WarmMode::Auto))
-            .await
-            .unwrap();
-
-        std::env::remove_var("MEMD_WARM_CLIENT_TIMEOUT_MS");
-        server.abort();
-        assert!(!result);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn auto_write_command_timeout_does_not_retry_cold_path() {
-        let _guard = WARM_TIMEOUT_ENV_LOCK.lock().await;
-        std::env::set_var("MEMD_WARM_CLIENT_TIMEOUT_MS", "50");
-        let dir = tempdir().unwrap();
-        let config = test_warm_config(dir.path().join("data"));
-        let socket = warm_socket_path(&config);
-        let server = tokio::spawn(serve_ping_then_hang_on_command(socket));
-
-        let error = try_run_warm_client(&config, &add_command(WarmMode::Auto))
-            .await
-            .unwrap_err();
-
-        std::env::remove_var("MEMD_WARM_CLIENT_TIMEOUT_MS");
-        server.abort();
-        let message = error.to_string();
-        assert!(message.contains("write command"));
-        assert!(message.contains("may still complete"));
-    }
-
-    #[test]
-    fn warm_client_log_name_tracks_command_kind() {
-        let search = search_command(false, WarmMode::Auto);
-        assert_eq!(warm_client_log_name(&search), "memd_search");
-
+        // 2. StoreAccess classification matches timeout retry safety.
         let agent_context = CliCommand::AgentContext {
             tenant_id: Some("t".to_string()),
             project_id: None,
@@ -3153,8 +2802,6 @@ mod tests {
             log_dir: None,
             warm: WarmMode::Auto,
         };
-        assert_eq!(warm_client_log_name(&agent_context), "memd_search");
-
         let report = CliCommand::Report {
             tenant_id: Some("t".to_string()),
             project_id: Some("p".to_string()),
@@ -3165,10 +2812,137 @@ mod tests {
             output: None,
             warm: WarmMode::Auto,
         };
-        assert_eq!(warm_client_log_name(&report), "memd_report");
 
-        let add = add_command(WarmMode::Auto);
-        assert_eq!(warm_client_log_name(&add), "memd_cli");
+        assert_eq!(
+            warm_client_log_name(&search_command(false, WarmMode::Auto)),
+            "memd_search"
+        );
+        assert_eq!(warm_client_log_name(&agent_context), "memd_search");
+        assert_eq!(warm_client_log_name(&report), "memd_report");
+        assert_eq!(
+            warm_client_log_name(&add_command(WarmMode::Auto)),
+            "memd_cli"
+        );
+
+        for cmd in [search_command(false, WarmMode::Auto), agent_context, report] {
+            assert_eq!(cmd.store_access(), StoreAccess::ReadOnly);
+        }
+        let writers = [
+            add_command(WarmMode::Auto),
+            CliCommand::Delete {
+                tenant_id: Some("t".to_string()),
+                chunk_id: "019e6d12-c1a7-7330-8bd8-4c9cdb45bc3c".to_string(),
+                warm: WarmMode::Auto,
+            },
+            CliCommand::ImportOmf {
+                tenant_id: Some("t".to_string()),
+                input: Some(PathBuf::from("input.json")),
+                include_archived: true,
+                fuzzy_threshold: None,
+                dry_run: false,
+                warm: WarmMode::Auto,
+            },
+            CliCommand::Purge {
+                tenant_id: "t".to_string(),
+                project_id: Some("p".to_string()),
+                older_than_days: 30,
+                limit: 100,
+                include_unreadable_active: true,
+                archive: None,
+                apply: false,
+                vacuum_metadata: false,
+                rewrite_segments: false,
+                warm: WarmMode::Auto,
+            },
+            CliCommand::Consolidate {
+                tenant_id: Some("t".to_string()),
+                project_id: Some("p".to_string()),
+                project_dir: PathBuf::from("/tmp/project"),
+                max_region: 50,
+                dry_run: true,
+                background: false,
+                force: false,
+                promote: false,
+                legacy_immediate: false,
+                warm: WarmMode::Auto,
+            },
+            CliCommand::Call {
+                tool: "memory.search".to_string(),
+                json: Some("{}".to_string()),
+                input: None,
+                output: None,
+                warm: WarmMode::Auto,
+            },
+            batch_command(false, WarmMode::Auto),
+        ];
+        for cmd in writers {
+            assert_eq!(cmd.store_access(), StoreAccess::Writer);
+        }
+
+        // 3. warm_routable agrees with warm_wire_command_from_cli.
+        let get = CliCommand::Get {
+            tenant_id: Some("t".to_string()),
+            chunk_id: Some("019e6d12-c1a7-7330-8bd8-4c9cdb45bc3c".to_string()),
+            chunk_id_positional: None,
+        };
+        assert!(get.warm_mode().is_none());
+        let representative = [
+            add_command(WarmMode::Auto),
+            CliCommand::Report {
+                tenant_id: Some("t".to_string()),
+                project_id: Some("p".to_string()),
+                since: "24h".to_string(),
+                format: ReportFormat::Json,
+                strict: true,
+                top: 5,
+                output: None,
+                warm: WarmMode::Auto,
+            },
+            batch_command(true, WarmMode::Auto),
+            search_command(true, WarmMode::Auto),
+            get,
+        ];
+        for cmd in &representative {
+            assert_eq!(
+                warm_routable(cmd),
+                warm_wire_command_from_cli(cmd).unwrap().is_some()
+            );
+        }
+        assert!(warm_routable(&CliCommand::ImportOmf {
+            tenant_id: Some("t".to_string()),
+            input: None,
+            include_archived: true,
+            fuzzy_threshold: None,
+            dry_run: true,
+            warm: WarmMode::Auto,
+        }));
+    }
+
+    #[tokio::test]
+    async fn unroutable_variants_rejected_when_required_and_fallback_when_auto() {
+        let dir = tempdir().unwrap();
+        let config = test_warm_config(dir.path().join("data"));
+
+        for (cmd, needle) in [
+            (
+                search_command(true, WarmMode::Required),
+                "include-superseded",
+            ),
+            (batch_command(true, WarmMode::Required), "stream"),
+        ] {
+            let msg = try_run_warm_client(&config, &cmd)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains(needle) && msg.contains("--warm"), "{msg}");
+        }
+
+        for cmd in [
+            search_command(true, WarmMode::Auto),
+            batch_command(true, WarmMode::Auto),
+        ] {
+            assert!(!try_run_warm_client(&config, &cmd).await.unwrap());
+        }
     }
 }
 

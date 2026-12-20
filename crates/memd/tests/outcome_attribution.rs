@@ -4,7 +4,7 @@ use memd::store::{
     stable_query_hash, OutcomeEvent, OutcomeEventId, OutcomeKind, OutcomeVerifier,
     RankingPolicyMode, RetrievalEpisode, RetrievalEpisodeId, RetrievalEpisodeItem, Store,
 };
-use memd::types::{ChunkType, MemoryChunk, ProjectId, TenantId};
+use memd::types::{ChunkId, ChunkType, MemoryChunk, ProjectId, TenantId};
 
 #[path = "common/mod.rs"]
 mod common;
@@ -18,6 +18,87 @@ fn open_store(path: &std::path::Path) -> PersistentStore {
         ..Default::default()
     })
     .unwrap()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn make_episode(
+    tenant: &TenantId,
+    project: Option<&str>,
+    query: &str,
+    created_at_ms: i64,
+    expires_at_ms: i64,
+) -> RetrievalEpisode {
+    RetrievalEpisode {
+        episode_id: RetrievalEpisodeId::new(),
+        tenant_id: tenant.clone(),
+        project_id: project.map(str::to_string),
+        query_hash: stable_query_hash(query),
+        query_mode: "generic".to_string(),
+        requested_k: 1,
+        fetched_k: 1,
+        rendered_k: 1,
+        policy_version: "outcome-v1".to_string(),
+        policy_mode: RankingPolicyMode::Shadow,
+        task_id: None,
+        thread_id: None,
+        created_at_ms,
+        expires_at_ms,
+    }
+}
+
+fn make_item(
+    episode_id: &RetrievalEpisodeId,
+    chunk_id: &ChunkId,
+    origin_tenant: &TenantId,
+    origin_project: Option<&str>,
+    rank: usize,
+    score: f32,
+    rendered: bool,
+) -> RetrievalEpisodeItem {
+    RetrievalEpisodeItem {
+        episode_id: episode_id.clone(),
+        chunk_id: chunk_id.clone(),
+        origin_tenant_id: origin_tenant.clone(),
+        origin_project_id: origin_project.map(str::to_string),
+        original_rank: rank,
+        original_score: score,
+        lane_scores_json: "{}".to_string(),
+        outcome_adjustment: 0.0,
+        served_rank: rendered.then_some(rank),
+        shadow_rank: Some(rank),
+        rendered,
+        source_dedup_group: None,
+    }
+}
+
+async fn record_single_episode<S: Store>(
+    store: &S,
+    tenant: &TenantId,
+    project: Option<&str>,
+    chunk_id: &ChunkId,
+    query: &str,
+    created_at_ms: i64,
+) -> RetrievalEpisodeId {
+    let episode = make_episode(
+        tenant,
+        project,
+        query,
+        created_at_ms,
+        created_at_ms + 86_400_000,
+    );
+    let episode_id = episode.episode_id.clone();
+    let item = make_item(&episode_id, chunk_id, tenant, project, 0, 1.0, true);
+    store
+        .record_retrieval_episode(episode, vec![item])
+        .await
+        .unwrap();
+    episode_id
 }
 
 #[test]
@@ -42,36 +123,25 @@ async fn episode_and_attributed_outcome_round_trip_without_raw_query() {
         .await
         .unwrap();
     let query = "private query with literal payload";
-    let episode = RetrievalEpisode {
-        episode_id: RetrievalEpisodeId::new(),
-        tenant_id: tenant.clone(),
-        project_id: Some(project.to_string()),
-        query_hash: stable_query_hash(query),
-        query_mode: "generic".to_string(),
-        requested_k: 1,
-        fetched_k: 1,
-        rendered_k: 1,
-        policy_version: "outcome-v1".to_string(),
-        policy_mode: RankingPolicyMode::Shadow,
-        task_id: Some("task-1".to_string()),
-        thread_id: Some("thread-1".to_string()),
-        created_at_ms: 1_700_000_000_000,
-        expires_at_ms: 1_707_776_000_000,
-    };
-    let item = RetrievalEpisodeItem {
-        episode_id: episode.episode_id.clone(),
-        chunk_id: chunk_id.clone(),
-        origin_tenant_id: tenant.clone(),
-        origin_project_id: Some(project.to_string()),
-        original_rank: 0,
-        original_score: 0.5,
-        lane_scores_json: "{\"base\":0.5}".to_string(),
-        outcome_adjustment: 0.0,
-        served_rank: Some(0),
-        shadow_rank: Some(0),
-        rendered: true,
-        source_dedup_group: None,
-    };
+    let mut episode = make_episode(
+        &tenant,
+        Some(project),
+        query,
+        1_700_000_000_000,
+        1_707_776_000_000,
+    );
+    episode.task_id = Some("task-1".to_string());
+    episode.thread_id = Some("thread-1".to_string());
+    let mut item = make_item(
+        &episode.episode_id,
+        &chunk_id,
+        &tenant,
+        Some(project),
+        0,
+        0.5,
+        true,
+    );
+    item.lane_scores_json = "{\"base\":0.5}".to_string();
     store
         .record_retrieval_episode(episode.clone(), vec![item])
         .await
@@ -81,7 +151,7 @@ async fn episode_and_attributed_outcome_round_trip_without_raw_query() {
         episode.episode_id.clone(),
         OutcomeKind::Passed,
         OutcomeVerifier::AutomatedTest,
-        vec![chunk_id.clone()],
+        vec![chunk_id],
         Vec::new(),
         Some("artifact:test-report".to_string()),
         1_700_000_001_000,
@@ -127,46 +197,35 @@ async fn outcome_rejects_unrendered_or_cross_scope_attribution() {
         )
         .await
         .unwrap();
-    let episode_id = RetrievalEpisodeId::new();
-    let episode = RetrievalEpisode {
-        episode_id: episode_id.clone(),
-        tenant_id: tenant.clone(),
-        project_id: Some("project_a".to_string()),
-        query_hash: stable_query_hash("q"),
-        query_mode: "generic".to_string(),
-        requested_k: 1,
-        fetched_k: 2,
-        rendered_k: 1,
-        policy_version: "outcome-v1".to_string(),
-        policy_mode: RankingPolicyMode::Shadow,
-        task_id: None,
-        thread_id: None,
-        created_at_ms: 1_700_000_000_000,
-        expires_at_ms: 1_707_776_000_000,
-    };
-    let items = [
-        (rendered.clone(), true, Some(0)),
-        (hidden.clone(), false, None),
-    ]
-    .into_iter()
-    .enumerate()
-    .map(
-        |(rank, (chunk_id, is_rendered, served_rank))| RetrievalEpisodeItem {
-            episode_id: episode_id.clone(),
-            chunk_id,
-            origin_tenant_id: tenant.clone(),
-            origin_project_id: Some("project_a".to_string()),
-            original_rank: rank,
-            original_score: 0.5 - rank as f32 * 0.1,
-            lane_scores_json: "{}".to_string(),
-            outcome_adjustment: 0.0,
-            served_rank,
-            shadow_rank: Some(rank),
-            rendered: is_rendered,
-            source_dedup_group: None,
-        },
-    )
-    .collect();
+    let mut episode = make_episode(
+        &tenant,
+        Some("project_a"),
+        "q",
+        1_700_000_000_000,
+        1_707_776_000_000,
+    );
+    episode.fetched_k = 2;
+    let episode_id = episode.episode_id.clone();
+    let items = vec![
+        make_item(
+            &episode_id,
+            &rendered,
+            &tenant,
+            Some("project_a"),
+            0,
+            0.5,
+            true,
+        ),
+        make_item(
+            &episode_id,
+            &hidden,
+            &tenant,
+            Some("project_a"),
+            1,
+            0.4,
+            false,
+        ),
+    ];
     store
         .record_retrieval_episode(episode, items)
         .await
@@ -221,45 +280,21 @@ async fn structured_record_outcome_returns_event_and_eligibility() {
         )
         .await
         .unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    let episode_id = RetrievalEpisodeId::new();
+    let now = now_ms();
+    let mut episode = make_episode(
+        &tenant,
+        Some("p"),
+        "API outcome query",
+        now,
+        now + 86_400_000,
+    );
+    episode.task_id = Some("task-api".to_string());
+    let episode_id = episode.episode_id.clone();
+    let mut item = make_item(&episode_id, &chunk_id, &tenant, Some("p"), 0, 1.0, true);
+    item.lane_scores_json = "{\"base\":1.0}".to_string();
     server
         .store()
-        .record_retrieval_episode(
-            RetrievalEpisode {
-                episode_id: episode_id.clone(),
-                tenant_id: tenant.clone(),
-                project_id: Some("p".to_string()),
-                query_hash: stable_query_hash("API outcome query"),
-                query_mode: "generic".to_string(),
-                requested_k: 1,
-                fetched_k: 1,
-                rendered_k: 1,
-                policy_version: "outcome-v1".to_string(),
-                policy_mode: RankingPolicyMode::Shadow,
-                task_id: Some("task-api".to_string()),
-                thread_id: None,
-                created_at_ms: now,
-                expires_at_ms: now + 86_400_000,
-            },
-            vec![RetrievalEpisodeItem {
-                episode_id: episode_id.clone(),
-                chunk_id: chunk_id.clone(),
-                origin_tenant_id: tenant.clone(),
-                origin_project_id: Some("p".to_string()),
-                original_rank: 0,
-                original_score: 1.0,
-                lane_scores_json: "{\"base\":1.0}".to_string(),
-                outcome_adjustment: 0.0,
-                served_rank: Some(0),
-                shadow_rank: Some(0),
-                rendered: true,
-                source_dedup_group: None,
-            }],
-        )
+        .record_retrieval_episode(episode, vec![item])
         .await
         .unwrap();
 
@@ -436,41 +471,21 @@ async fn episode_finalization_tracks_the_actual_rendered_order() {
         .add(MemoryChunk::new(tenant.clone(), "second", ChunkType::Doc))
         .await
         .unwrap();
-    let episode_id = RetrievalEpisodeId::new();
-    let episode = RetrievalEpisode {
-        episode_id: episode_id.clone(),
-        tenant_id: tenant.clone(),
-        project_id: None,
-        query_hash: stable_query_hash("rerank query"),
-        query_mode: "generic".to_string(),
-        requested_k: 2,
-        fetched_k: 2,
-        rendered_k: 2,
-        policy_version: "outcome-v1".to_string(),
-        policy_mode: RankingPolicyMode::Shadow,
-        task_id: None,
-        thread_id: None,
-        created_at_ms: 1_700_000_000_000,
-        expires_at_ms: 1_707_776_000_000,
-    };
-    let items = [first.clone(), second.clone()]
-        .into_iter()
-        .enumerate()
-        .map(|(rank, chunk_id)| RetrievalEpisodeItem {
-            episode_id: episode_id.clone(),
-            chunk_id,
-            origin_tenant_id: tenant.clone(),
-            origin_project_id: None,
-            original_rank: rank,
-            original_score: 1.0 - rank as f32,
-            lane_scores_json: "{}".to_string(),
-            outcome_adjustment: 0.0,
-            served_rank: Some(rank),
-            shadow_rank: Some(rank),
-            rendered: true,
-            source_dedup_group: None,
-        })
-        .collect();
+    let mut episode = make_episode(
+        &tenant,
+        None,
+        "rerank query",
+        1_700_000_000_000,
+        1_707_776_000_000,
+    );
+    episode.requested_k = 2;
+    episode.fetched_k = 2;
+    episode.rendered_k = 2;
+    let episode_id = episode.episode_id.clone();
+    let items = vec![
+        make_item(&episode_id, &first, &tenant, None, 0, 1.0, true),
+        make_item(&episode_id, &second, &tenant, None, 1, 0.0, true),
+    ];
     store
         .record_retrieval_episode(episode, items)
         .await
@@ -485,7 +500,7 @@ async fn episode_finalization_tracks_the_actual_rendered_order() {
         .await
         .unwrap()
         .unwrap();
-    let rank = |chunk_id: &memd::types::ChunkId| {
+    let rank = |chunk_id: &ChunkId| {
         items
             .iter()
             .find(|item| &item.chunk_id == chunk_id)
@@ -524,42 +539,15 @@ async fn eligible_outcomes_produce_project_scoped_decayed_priors() {
         .await
         .unwrap();
     let now = 1_700_000_001_000;
-    let episode_id = RetrievalEpisodeId::new();
-    store
-        .record_retrieval_episode(
-            RetrievalEpisode {
-                episode_id: episode_id.clone(),
-                tenant_id: tenant.clone(),
-                project_id: Some("project_a".to_string()),
-                query_hash: stable_query_hash("prior query"),
-                query_mode: "generic".to_string(),
-                requested_k: 1,
-                fetched_k: 1,
-                rendered_k: 1,
-                policy_version: "outcome-v1".to_string(),
-                policy_mode: RankingPolicyMode::Shadow,
-                task_id: None,
-                thread_id: None,
-                created_at_ms: now - 1_000,
-                expires_at_ms: now + 86_400_000,
-            },
-            vec![RetrievalEpisodeItem {
-                episode_id: episode_id.clone(),
-                chunk_id: positive.clone(),
-                origin_tenant_id: tenant.clone(),
-                origin_project_id: Some("project_a".to_string()),
-                original_rank: 0,
-                original_score: 1.0,
-                lane_scores_json: "{}".to_string(),
-                outcome_adjustment: 0.0,
-                served_rank: Some(0),
-                shadow_rank: Some(0),
-                rendered: true,
-                source_dedup_group: None,
-            }],
-        )
-        .await
-        .unwrap();
+    let episode_id = record_single_episode(
+        &store,
+        &tenant,
+        Some("project_a"),
+        &positive,
+        "prior query",
+        now - 1_000,
+    )
+    .await;
     store
         .record_outcome(
             &tenant,
@@ -609,42 +597,15 @@ async fn eligible_outcomes_produce_project_scoped_decayed_priors() {
         .unwrap()
         .is_empty());
 
-    let tenant_wide_episode_id = RetrievalEpisodeId::new();
-    store
-        .record_retrieval_episode(
-            RetrievalEpisode {
-                episode_id: tenant_wide_episode_id.clone(),
-                tenant_id: tenant.clone(),
-                project_id: None,
-                query_hash: stable_query_hash("tenant-wide prior query"),
-                query_mode: "generic".to_string(),
-                requested_k: 1,
-                fetched_k: 1,
-                rendered_k: 1,
-                policy_version: "outcome-v1".to_string(),
-                policy_mode: RankingPolicyMode::Shadow,
-                task_id: None,
-                thread_id: None,
-                created_at_ms: now - 1_000,
-                expires_at_ms: now + 86_400_000,
-            },
-            vec![RetrievalEpisodeItem {
-                episode_id: tenant_wide_episode_id.clone(),
-                chunk_id: unscoped.clone(),
-                origin_tenant_id: tenant.clone(),
-                origin_project_id: None,
-                original_rank: 0,
-                original_score: 1.0,
-                lane_scores_json: "{}".to_string(),
-                outcome_adjustment: 0.0,
-                served_rank: Some(0),
-                shadow_rank: Some(0),
-                rendered: true,
-                source_dedup_group: None,
-            }],
-        )
-        .await
-        .unwrap();
+    let tenant_wide_episode_id = record_single_episode(
+        &store,
+        &tenant,
+        None,
+        &unscoped,
+        "tenant-wide prior query",
+        now - 1_000,
+    )
+    .await;
     store
         .record_outcome(
             &tenant,
@@ -692,49 +653,25 @@ async fn legacy_codex_scanner_acceptance_does_not_enter_persistent_priors() {
         .await
         .unwrap();
     let now = 1_700_000_001_000;
-    let legacy_episode_id = RetrievalEpisodeId::new();
-    let verified_episode_id = RetrievalEpisodeId::new();
-    for episode_id in [&legacy_episode_id, &verified_episode_id] {
-        store
-            .record_retrieval_episode(
-                RetrievalEpisode {
-                    episode_id: episode_id.clone(),
-                    tenant_id: tenant.clone(),
-                    project_id: Some(project.to_string()),
-                    query_hash: stable_query_hash("legacy scanner prior"),
-                    query_mode: "generic".to_string(),
-                    requested_k: 1,
-                    fetched_k: 1,
-                    rendered_k: 1,
-                    policy_version: "outcome-v1".to_string(),
-                    policy_mode: RankingPolicyMode::Shadow,
-                    task_id: None,
-                    thread_id: None,
-                    created_at_ms: now - 1_000,
-                    expires_at_ms: now + 86_400_000,
-                },
-                vec![RetrievalEpisodeItem {
-                    episode_id: episode_id.clone(),
-                    chunk_id: chunk_id.clone(),
-                    origin_tenant_id: tenant.clone(),
-                    origin_project_id: Some(project.to_string()),
-                    original_rank: 0,
-                    original_score: 1.0,
-                    lane_scores_json: "{}".to_string(),
-                    outcome_adjustment: 0.0,
-                    served_rank: Some(0),
-                    shadow_rank: Some(0),
-                    rendered: true,
-                    source_dedup_group: None,
-                }],
-            )
-            .await
-            .unwrap();
-    }
+    let legacy_episode_id = record_single_episode(
+        &store,
+        &tenant,
+        Some(project),
+        &chunk_id,
+        "legacy scanner prior",
+        now - 1_000,
+    )
+    .await;
+    let verified_episode_id = record_single_episode(
+        &store,
+        &tenant,
+        Some(project),
+        &chunk_id,
+        "legacy scanner prior",
+        now - 1_000,
+    )
+    .await;
 
-    // Simulate an already-persisted event from the old scanner. New writes
-    // reject this eligibility combination, but existing audit history must
-    // remain readable while the aggregation boundary ignores it.
     let connection = rusqlite::Connection::open(temp.path().join("metadata.db")).unwrap();
     connection
         .execute(
@@ -802,40 +739,25 @@ async fn aliased_outcomes_update_only_the_requester_scope() {
         .await
         .unwrap();
     let now = 1_700_000_001_000;
-    let episode_id = RetrievalEpisodeId::new();
+    let episode = make_episode(
+        &requester,
+        Some("requester_project"),
+        "aliased retrieval",
+        now - 1_000,
+        now + 86_400_000,
+    );
+    let episode_id = episode.episode_id.clone();
+    let item = make_item(
+        &episode_id,
+        &chunk_id,
+        &origin,
+        Some("origin_project"),
+        0,
+        1.0,
+        true,
+    );
     store
-        .record_retrieval_episode(
-            RetrievalEpisode {
-                episode_id: episode_id.clone(),
-                tenant_id: requester.clone(),
-                project_id: Some("requester_project".to_string()),
-                query_hash: stable_query_hash("aliased retrieval"),
-                query_mode: "generic".to_string(),
-                requested_k: 1,
-                fetched_k: 1,
-                rendered_k: 1,
-                policy_version: "outcome-v1".to_string(),
-                policy_mode: RankingPolicyMode::Shadow,
-                task_id: None,
-                thread_id: None,
-                created_at_ms: now - 1_000,
-                expires_at_ms: now + 86_400_000,
-            },
-            vec![RetrievalEpisodeItem {
-                episode_id: episode_id.clone(),
-                chunk_id: chunk_id.clone(),
-                origin_tenant_id: origin.clone(),
-                origin_project_id: Some("origin_project".to_string()),
-                original_rank: 0,
-                original_score: 1.0,
-                lane_scores_json: "{}".to_string(),
-                outcome_adjustment: 0.0,
-                served_rank: Some(0),
-                shadow_rank: Some(0),
-                rendered: true,
-                source_dedup_group: None,
-            }],
-        )
+        .record_retrieval_episode(episode, vec![item])
         .await
         .unwrap();
     store
@@ -900,48 +822,17 @@ async fn verified_outcomes_change_shadow_order_without_changing_served_order() {
         )
         .await
         .unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let now = now_ms();
     for offset in 0..6 {
-        let episode_id = RetrievalEpisodeId::new();
-        server
-            .store()
-            .record_retrieval_episode(
-                RetrievalEpisode {
-                    episode_id: episode_id.clone(),
-                    tenant_id: tenant.clone(),
-                    project_id: Some(project.to_string()),
-                    query_hash: stable_query_hash("historical shadow query"),
-                    query_mode: "generic".to_string(),
-                    requested_k: 1,
-                    fetched_k: 1,
-                    rendered_k: 1,
-                    policy_version: "outcome-v1".to_string(),
-                    policy_mode: RankingPolicyMode::Shadow,
-                    task_id: None,
-                    thread_id: None,
-                    created_at_ms: now - 10_000 + offset,
-                    expires_at_ms: now + 86_400_000,
-                },
-                vec![RetrievalEpisodeItem {
-                    episode_id: episode_id.clone(),
-                    chunk_id: helped.clone(),
-                    origin_tenant_id: tenant.clone(),
-                    origin_project_id: Some(project.to_string()),
-                    original_rank: 0,
-                    original_score: 1.0,
-                    lane_scores_json: "{}".to_string(),
-                    outcome_adjustment: 0.0,
-                    served_rank: Some(0),
-                    shadow_rank: Some(0),
-                    rendered: true,
-                    source_dedup_group: None,
-                }],
-            )
-            .await
-            .unwrap();
+        let episode_id = record_single_episode(
+            server.store(),
+            &tenant,
+            Some(project),
+            &helped,
+            "historical shadow query",
+            now - 10_000 + offset,
+        )
+        .await;
         server
             .store()
             .record_outcome(
@@ -1010,48 +901,17 @@ async fn verified_harmful_outcomes_demote_shadow_rank_without_changing_served_or
         )
         .await
         .unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let now = now_ms();
     for offset in 0..6 {
-        let episode_id = RetrievalEpisodeId::new();
-        server
-            .store()
-            .record_retrieval_episode(
-                RetrievalEpisode {
-                    episode_id: episode_id.clone(),
-                    tenant_id: tenant.clone(),
-                    project_id: Some(project.to_string()),
-                    query_hash: stable_query_hash("historical harmful query"),
-                    query_mode: "generic".to_string(),
-                    requested_k: 1,
-                    fetched_k: 1,
-                    rendered_k: 1,
-                    policy_version: "outcome-v1".to_string(),
-                    policy_mode: RankingPolicyMode::Shadow,
-                    task_id: None,
-                    thread_id: None,
-                    created_at_ms: now - 10_000 + offset,
-                    expires_at_ms: now + 86_400_000,
-                },
-                vec![RetrievalEpisodeItem {
-                    episode_id: episode_id.clone(),
-                    chunk_id: harmful.clone(),
-                    origin_tenant_id: tenant.clone(),
-                    origin_project_id: Some(project.to_string()),
-                    original_rank: 0,
-                    original_score: 1.0,
-                    lane_scores_json: "{}".to_string(),
-                    outcome_adjustment: 0.0,
-                    served_rank: Some(0),
-                    shadow_rank: Some(0),
-                    rendered: true,
-                    source_dedup_group: None,
-                }],
-            )
-            .await
-            .unwrap();
+        let episode_id = record_single_episode(
+            server.store(),
+            &tenant,
+            Some(project),
+            &harmful,
+            "historical harmful query",
+            now - 10_000 + offset,
+        )
+        .await;
         server
             .store()
             .record_outcome(

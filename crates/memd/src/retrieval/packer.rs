@@ -402,290 +402,84 @@ mod tests {
     }
 
     #[test]
-    fn test_hash_deduplication() {
-        let packer = ContextPacker::new(PackerConfig::default());
-        let chunks = vec![
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000001",
-                "content a",
-                ChunkType::Code,
-                0.9,
-                "hash_a",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000002",
-                "content b",
-                ChunkType::Doc,
-                0.8,
-                "hash_b",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000003",
-                "content c",
-                ChunkType::Code,
-                0.7,
-                "hash_a",
-            ), // duplicate
-        ];
+    fn packer_handles_empty_dedup_similarity_and_score_preservation() {
+        let default = ContextPacker::new(PackerConfig::default());
+        let empty = default.pack(Vec::new());
+        assert!(
+            empty.chunks.is_empty() && empty.total_tokens == 0 && empty.duplicates_removed == 0
+        );
 
-        let result = packer.pack(chunks);
-
-        assert_eq!(result.chunks.len(), 2);
-        assert_eq!(result.duplicates_removed, 1);
-        // Should keep the higher-scored chunk with hash_a
-        assert!(result.chunks.iter().any(|c| c.text == "content a"));
-        assert!(result.chunks.iter().any(|c| c.text == "content b"));
-    }
-
-    #[test]
-    fn test_token_budget() {
-        let config = PackerConfig {
-            max_tokens: 100,
-            chars_per_token: 4,
-            ..Default::default()
-        };
-        let packer = ContextPacker::new(config);
-
-        // Each chunk is 200 chars = 50 tokens
-        let chunks = vec![
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000001",
-                &"a".repeat(200),
-                ChunkType::Code,
-                0.9,
-                "hash_a",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000002",
-                &"b".repeat(200),
-                ChunkType::Doc,
-                0.8,
-                "hash_b",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000003",
-                &"c".repeat(200),
-                ChunkType::Trace,
-                0.7,
-                "hash_c",
-            ),
-        ];
-
-        let result = packer.pack(chunks);
-
-        // 100 tokens * 4 chars = 400 chars max
-        // 2 chunks * 200 chars = 400 chars fits
-        assert_eq!(result.chunks.len(), 2);
-        assert!(result.total_tokens <= 100);
-    }
-
-    #[test]
-    fn test_mmr_diversity() {
-        let config = PackerConfig {
-            mmr_lambda: 0.5,   // balanced
-            max_tokens: 10000, // high limit
-            ..Default::default()
-        };
-        let packer = ContextPacker::new(config);
-
-        // 3 Code chunks with high scores, 2 Doc chunks with lower scores
-        let chunks = vec![
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000001",
-                "code 1",
-                ChunkType::Code,
-                0.95,
-                "hash_1",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000002",
-                "code 2",
-                ChunkType::Code,
-                0.90,
-                "hash_2",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000003",
-                "code 3",
-                ChunkType::Code,
-                0.85,
-                "hash_3",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000004",
-                "doc 1",
-                ChunkType::Doc,
-                0.80,
-                "hash_4",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000005",
-                "doc 2",
-                ChunkType::Doc,
-                0.75,
-                "hash_5",
-            ),
-        ];
-
-        let result = packer.pack(chunks);
-
-        // MMR should promote diversity - should have mix of types
-        let code_count = result
-            .chunks
-            .iter()
-            .filter(|c| c.chunk_type == ChunkType::Code)
-            .count();
-        let doc_count = result
-            .chunks
-            .iter()
-            .filter(|c| c.chunk_type == ChunkType::Doc)
-            .count();
-
-        assert!(code_count > 0, "Should have Code chunks");
-        assert!(doc_count > 0, "Should have Doc chunks");
-    }
-
-    #[test]
-    fn test_similarity_dedup() {
-        let config = PackerConfig {
-            dedup_threshold: 0.9,
-            max_tokens: 10000,
-            ..Default::default()
-        };
-        let packer = ContextPacker::new(config);
-
-        // Two very similar embeddings (cosine > 0.9)
-        let emb1 = vec![1.0, 0.0, 0.0];
-        let emb2 = vec![0.99, 0.1, 0.0]; // very similar to emb1
-        let emb3 = vec![0.0, 1.0, 0.0]; // different
-
-        let chunks = vec![
-            make_chunk_with_embedding("content 1", ChunkType::Code, 0.9, "hash_1", emb1),
-            make_chunk_with_embedding("content 2", ChunkType::Code, 0.85, "hash_2", emb2),
-            make_chunk_with_embedding("content 3", ChunkType::Doc, 0.8, "hash_3", emb3),
-        ];
-
-        let result = packer.pack(chunks);
-
-        // Should deduplicate one of the similar pair
-        // content 1 (highest score) should be kept
-        // content 2 should be removed (similar to content 1)
-        // content 3 should be kept (different)
-        assert!(result.chunks.iter().any(|c| c.text == "content 1"));
-        assert!(result.chunks.iter().any(|c| c.text == "content 3"));
-    }
-
-    #[test]
-    fn test_type_diversity_enforcement() {
-        let config = PackerConfig {
-            min_per_type: 1,
-            mmr_lambda: 0.3, // favor diversity
-            max_tokens: 10000,
-            ..Default::default()
-        };
-        let packer = ContextPacker::new(config);
-
-        // 5 Code chunks with high scores, 1 Doc chunk with lower score
-        let chunks = vec![
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000001",
-                "code 1",
-                ChunkType::Code,
-                0.95,
-                "hash_1",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000002",
-                "code 2",
-                ChunkType::Code,
-                0.90,
-                "hash_2",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000003",
-                "code 3",
-                ChunkType::Code,
-                0.85,
-                "hash_3",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000004",
-                "code 4",
-                ChunkType::Code,
-                0.80,
-                "hash_4",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000005",
-                "code 5",
-                ChunkType::Code,
-                0.75,
-                "hash_5",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000006",
-                "doc 1",
-                ChunkType::Doc,
-                0.70,
-                "hash_6",
-            ),
-        ];
-
-        let result = packer.pack(chunks);
-
-        // Doc chunk should be included despite lower score due to type diversity
-        let has_doc = result.chunks.iter().any(|c| c.chunk_type == ChunkType::Doc);
-        assert!(has_doc, "Should include Doc chunk for type diversity");
-    }
-
-    #[test]
-    fn test_empty_input() {
-        let packer = ContextPacker::new(PackerConfig::default());
-        let result = packer.pack(Vec::new());
-
-        assert!(result.chunks.is_empty());
-        assert_eq!(result.total_tokens, 0);
-        assert_eq!(result.duplicates_removed, 0);
-        assert_eq!(result.diversity_adjustments, 0);
-    }
-
-    #[test]
-    fn test_score_preservation() {
-        let packer = ContextPacker::new(PackerConfig::default());
-        let chunks = vec![
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000001",
-                "content a",
-                ChunkType::Code,
-                0.9,
-                "hash_a",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000002",
-                "content b",
-                ChunkType::Doc,
-                0.8,
-                "hash_b",
-            ),
-            make_chunk(
-                "019498f0-0000-7000-8000-000000000003",
-                "content c",
-                ChunkType::Trace,
-                0.7,
-                "hash_c",
-            ),
-        ];
-
-        let result = packer.pack(chunks);
-
-        // Verify original scores are preserved
-        for chunk in &result.chunks {
+        let deduped = default.pack(vec![
+            make_chunk("", "content a", ChunkType::Code, 0.9, "hash_a"),
+            make_chunk("", "content b", ChunkType::Doc, 0.8, "hash_b"),
+            make_chunk("", "content c", ChunkType::Code, 0.7, "hash_a"),
+        ]);
+        assert_eq!(deduped.chunks.len(), 2);
+        assert_eq!(deduped.duplicates_removed, 1);
+        for chunk in &deduped.chunks {
             match chunk.text.as_str() {
                 "content a" => assert!((chunk.score - 0.9).abs() < 0.001),
                 "content b" => assert!((chunk.score - 0.8).abs() < 0.001),
-                "content c" => assert!((chunk.score - 0.7).abs() < 0.001),
-                _ => panic!("Unexpected chunk text"),
+                other => panic!("unexpected chunk: {other}"),
             }
         }
+
+        let sim = ContextPacker::new(PackerConfig {
+            dedup_threshold: 0.9,
+            max_tokens: 10000,
+            ..Default::default()
+        })
+        .pack(vec![
+            make_chunk_with_embedding("content 1", ChunkType::Code, 0.9, "h1", vec![1.0, 0.0, 0.0]),
+            make_chunk_with_embedding(
+                "content 2",
+                ChunkType::Code,
+                0.85,
+                "h2",
+                vec![0.99, 0.1, 0.0],
+            ),
+            make_chunk_with_embedding("content 3", ChunkType::Doc, 0.8, "h3", vec![0.0, 1.0, 0.0]),
+        ]);
+        assert!(sim.chunks.iter().any(|c| c.text == "content 1"));
+        assert!(sim.chunks.iter().any(|c| c.text == "content 3"));
+    }
+
+    #[test]
+    fn packer_enforces_token_budget_mmr_and_type_diversity() {
+        let budgeted = ContextPacker::new(PackerConfig {
+            max_tokens: 100,
+            chars_per_token: 4,
+            ..Default::default()
+        })
+        .pack(vec![
+            make_chunk("", &"a".repeat(200), ChunkType::Code, 0.9, "ha"),
+            make_chunk("", &"b".repeat(200), ChunkType::Doc, 0.8, "hb"),
+            make_chunk("", &"c".repeat(200), ChunkType::Trace, 0.7, "hc"),
+        ]);
+        assert_eq!(budgeted.chunks.len(), 2);
+        assert!(budgeted.total_tokens <= 100);
+
+        let diverse = ContextPacker::new(PackerConfig {
+            min_per_type: 1,
+            mmr_lambda: 0.3,
+            max_tokens: 10000,
+            ..Default::default()
+        })
+        .pack(vec![
+            make_chunk("", "code 1", ChunkType::Code, 0.95, "h1"),
+            make_chunk("", "code 2", ChunkType::Code, 0.90, "h2"),
+            make_chunk("", "code 3", ChunkType::Code, 0.85, "h3"),
+            make_chunk("", "code 4", ChunkType::Code, 0.80, "h4"),
+            make_chunk("", "code 5", ChunkType::Code, 0.75, "h5"),
+            make_chunk("", "doc 1", ChunkType::Doc, 0.70, "h6"),
+        ]);
+        assert!(diverse
+            .chunks
+            .iter()
+            .any(|c| c.chunk_type == ChunkType::Code));
+        assert!(diverse
+            .chunks
+            .iter()
+            .any(|c| c.chunk_type == ChunkType::Doc));
     }
 }

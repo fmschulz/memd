@@ -1118,9 +1118,12 @@ fn sanitize_id(raw: &str, fallback: &str) -> String {
 mod tests {
     use super::*;
     use crate::cli::scope::main_checkout_of_linked_worktree;
+    use crate::cli::scope::tests::owned_below;
+    use crate::experience::{record_case, CaseFile, ExperienceContext};
     use crate::hit_stats::{record_hits_to_data_dir, HitRecord};
     use crate::store::{MemoryStore, PersistentStore, PersistentStoreConfig};
     use crate::types::{ChunkType, MemoryChunk};
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     fn disabled_inputs() -> AutoScopeInputs {
@@ -1143,8 +1146,225 @@ mod tests {
         }
     }
 
+    fn inputs_owning_nothing() -> AutoScopeInputs {
+        AutoScopeInputs {
+            owns: Arc::new(|_| false),
+            ..enabled_inputs("alice")
+        }
+    }
+
+    fn write_scope(dir: &Path, tenant: &str, project: &str) {
+        std::fs::create_dir_all(dir.join(".memd")).unwrap();
+        let scope = ProjectScopeConfig {
+            tenant_id: tenant.to_string(),
+            project_id: Some(project.to_string()),
+            interface: "cli".to_string(),
+            cli_command: "memd".to_string(),
+            agent_context_output: ".memd/context.md".to_string(),
+            project_dir: dir.display().to_string(),
+        };
+        std::fs::write(
+            dir.join(".memd/project_scope.json"),
+            format!("{}\n", serde_json::to_string_pretty(&scope).unwrap()),
+        )
+        .unwrap();
+    }
+
+    fn read_scope_json(dir: &Path) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(dir.join(".memd/project_scope.json")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn linked_worktree_layout(root: &Path, relative_gitdir: bool) -> (PathBuf, PathBuf) {
+        let main = root.join("My-Repo");
+        let admin = main.join(".git/worktrees/cc-wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let worktree = main.join(".claude/worktrees/cc-20261017-074438-555a");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}/.git\n", worktree.display()),
+        )
+        .unwrap();
+        let target = if relative_gitdir {
+            "../../../.git/worktrees/cc-wt".to_string()
+        } else {
+            admin.display().to_string()
+        };
+        std::fs::write(worktree.join(".git"), format!("gitdir: {target}\n")).unwrap();
+        (main, worktree)
+    }
+
+    fn linked_worktree_at(root: &Path, inside_main: bool) -> (PathBuf, PathBuf) {
+        if inside_main {
+            return linked_worktree_layout(root, false);
+        }
+        let main = root.join("Main-Repo");
+        let admin = main.join(".git/worktrees/sibling-wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let worktree = root.join("sibling-wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            admin.join("gitdir"),
+            format!("{}/.git\n", worktree.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        (main, worktree)
+    }
+
+    fn repository_with_a_symlinked_memd(root: &Path) -> (PathBuf, PathBuf) {
+        let repo = root.join("repo");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, repo.join(".memd")).unwrap();
+        (repo, elsewhere)
+    }
+
+    fn repository_with_subdirectory(root: &Path) -> (PathBuf, PathBuf) {
+        let repo = root.join("Fresh-Repo");
+        let sub = repo.join("review");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        (repo, sub)
+    }
+
+    fn home_with_a_scope_and_a_loose_folder(root: &Path) -> (PathBuf, PathBuf) {
+        let home = root.join("home");
+        let folder = home.join("Downloads/My-Folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_scope(&home, "home_tenant", "home_project");
+        (home, folder)
+    }
+
+    fn open_test_store(data_dir: &Path) -> PersistentStore {
+        PersistentStore::open(PersistentStoreConfig {
+            data_dir: data_dir.to_path_buf(),
+            enable_dense_search: false,
+            enable_hybrid_search: false,
+            backfill_hnsw_on_startup: false,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn ids_a_start_would_use(dir: &Path) -> Option<ScopeIds> {
+        let dir = absolutize_project_dir(dir).unwrap();
+        let repository =
+            locate_repository(&dir, canonical_home().as_deref(), &owned_by_current_user);
+        match look_up_scope(&dir, repository.as_ref(), &owned_by_current_user) {
+            ScopeLookup::Found { ids, .. } => Some(ids),
+            ScopeLookup::Missing { id_source, .. } => Some((
+                "alice".to_string(),
+                Some(derive_project_id(&id_source, &owned_by_current_user)),
+            )),
+            ScopeLookup::Invalid { .. } => None,
+        }
+    }
+
+    async fn seed_content<S: Store>(store: &S, dir: &Path) {
+        let Some((tenant, project)) = ids_a_start_would_use(dir) else {
+            return;
+        };
+        let mut chunk = MemoryChunk::new(
+            TenantId::new(&tenant).unwrap(),
+            "Seeded fact: this project has stored content.",
+            ChunkType::Summary,
+        );
+        if let Some(project) = project {
+            chunk = chunk.with_project(ProjectId::from(project.as_str()));
+        }
+        store.add(chunk).await.unwrap();
+    }
+
+    async fn seed_fact(store: &PersistentStore, tenant: &str, project: &str) {
+        let chunk = MemoryChunk::new(
+            TenantId::new(tenant).unwrap(),
+            "Seeded fact: this project has stored content.",
+            ChunkType::Summary,
+        )
+        .with_project(ProjectId::from(project));
+        store.add(chunk).await.unwrap();
+    }
+
+    async fn add_unconsolidated_chunks(store: &PersistentStore, project: &str, count: usize) {
+        for index in 0..count {
+            store
+                .add(
+                    MemoryChunk::new(
+                        TenantId::new("alice").unwrap(),
+                        format!(
+                            "Observation {index}: the {project} project uses fact number {index}."
+                        ),
+                        ChunkType::Summary,
+                    )
+                    .with_project(ProjectId::from(project)),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn start_in(store: &PersistentStore, project_dir: &Path) -> Value {
+        run_session_start_inner(
+            store,
+            SessionStartOptions {
+                project_dir: project_dir.to_path_buf(),
+            },
+            enabled_inputs("alice"),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn start(project_dir: &Path) -> Value {
+        let data = tempdir().unwrap();
+        let store = open_test_store(data.path());
+        seed_content(&store, project_dir).await;
+        start_in(&store, project_dir).await
+    }
+
+    async fn start_empty(project_dir: &Path) -> Value {
+        let data = tempdir().unwrap();
+        let store = open_test_store(data.path());
+        start_in(&store, project_dir).await
+    }
+
+    async fn start_below(store: &PersistentStore, project_dir: &Path, home: &Path) -> Value {
+        run_session_start_inner(
+            store,
+            SessionStartOptions {
+                project_dir: project_dir.to_path_buf(),
+            },
+            AutoScopeInputs {
+                home: Some(home.to_path_buf()),
+                ..enabled_inputs("alice")
+            },
+        )
+        .await
+        .unwrap()
+    }
+
     #[test]
-    fn native_hook_payload_keeps_only_allowlisted_context() {
+    fn native_hook_payload_allowlist_and_size_limit() {
         let dir = tempdir().unwrap();
         let payload = json!({
             "session_id": "claude-session",
@@ -1181,110 +1401,47 @@ mod tests {
             native_hook_project_dir(Path::new("/explicit/project"), &context),
             Path::new("/explicit/project")
         );
-        assert!(!serialized.contains("prompt"));
-        assert!(!serialized.contains("transcript"));
-        assert!(!serialized.contains("tool_input"));
-        assert!(!serialized.contains("do not retain"));
-    }
+        for forbidden in ["prompt", "transcript", "tool_input", "do not retain"] {
+            assert!(!serialized.contains(forbidden), "leaked {forbidden}");
+        }
 
-    #[test]
-    fn native_hook_payload_is_bounded() {
-        let payload = vec![b' '; MAX_NATIVE_HOOK_BYTES as usize + 1];
+        // Oversized payloads are rejected.
+        let oversized = vec![b' '; MAX_NATIVE_HOOK_BYTES as usize + 1];
         let error = parse_native_hook_context(
             NativeHookHarness::Codex,
-            std::io::Cursor::new(payload),
+            std::io::Cursor::new(oversized),
             Path::new("."),
         )
         .unwrap_err();
-
         assert!(error.to_string().contains("exceeds 65536 bytes"));
     }
 
     #[tokio::test]
-    async fn missing_scope_with_auto_disabled_is_a_clean_noop() {
+    async fn auto_scope_disabled_minimal_creation_and_existing_preservation() {
+        // 1. Disabled auto-scope is a clean noop.
         let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        let result = run_session_start_inner(
+        let disabled_dir = tempdir().unwrap();
+        let disabled = run_session_start_inner(
             &store,
             SessionStartOptions {
-                project_dir: dir.path().to_path_buf(),
+                project_dir: disabled_dir.path().to_path_buf(),
             },
             disabled_inputs(),
         )
         .await
         .unwrap();
-        assert_eq!(result["skipped"], "auto_scope_disabled");
-        assert!(!dir.path().join(".memd/project_scope.json").exists());
-    }
+        assert_eq!(disabled["skipped"], "auto_scope_disabled");
+        assert!(!disabled_dir
+            .path()
+            .join(".memd/project_scope.json")
+            .exists());
 
-    #[tokio::test]
-    async fn memd_skip_marker_suppresses_auto_scope() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join(".memd-skip"), "").unwrap();
-        let result = run_session_start_inner(
-            &store,
-            SessionStartOptions {
-                project_dir: dir.path().to_path_buf(),
-            },
-            enabled_inputs("alice"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result["skipped"], "memd_skip_present");
-        assert!(!dir.path().join(".memd/project_scope.json").exists());
-    }
-
-    #[tokio::test]
-    async fn memd_skip_marker_suppresses_initialized_repository() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        let memd_dir = dir.path().join(".memd");
-        std::fs::create_dir_all(&memd_dir).unwrap();
-        let existing = ProjectScopeConfig {
-            tenant_id: "preexisting".to_string(),
-            project_id: Some("keep_me".to_string()),
-            interface: "cli".to_string(),
-            cli_command: "memd".to_string(),
-            agent_context_output: ".memd/context.md".to_string(),
-            project_dir: dir.path().display().to_string(),
-        };
-        let scope_bytes = format!("{}\n", serde_json::to_string_pretty(&existing).unwrap());
-        std::fs::write(memd_dir.join("project_scope.json"), &scope_bytes).unwrap();
-        std::fs::write(dir.path().join("memory.md"), "keep existing memory\n").unwrap();
-        std::fs::write(dir.path().join(".memd-skip"), "").unwrap();
-
-        let result = run_session_start_inner(
-            &store,
-            SessionStartOptions {
-                project_dir: dir.path().to_path_buf(),
-            },
-            enabled_inputs("ignored"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result["skipped"], "memd_skip_present");
-        assert_eq!(
-            std::fs::read(memd_dir.join("project_scope.json")).unwrap(),
-            scope_bytes.as_bytes()
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("memory.md")).unwrap(),
-            "keep existing memory\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn auto_scope_writes_minimal_project_scope_and_runs_session() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        // Give the dir a stable basename so we can assert on project_id.
-        let project_dir = dir.path().join("my-cool-repo");
+        // 2. Enabled auto-scope writes only minimal project_scope.json + memory.md.
+        let auto_root = tempdir().unwrap();
+        let project_dir = auto_root.path().join("my-cool-repo");
         std::fs::create_dir_all(&project_dir).unwrap();
         seed_content(&store, &project_dir).await;
-
-        let result = run_session_start_inner(
+        let created = run_session_start_inner(
             &store,
             SessionStartOptions {
                 project_dir: project_dir.clone(),
@@ -1293,120 +1450,136 @@ mod tests {
         )
         .await
         .unwrap();
-
-        assert_eq!(result["auto_scoped"], true);
-        assert!(result.get("memory_md").is_some());
-
-        let scope: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(project_dir.join(".memd/project_scope.json")).unwrap(),
-        )
-        .unwrap();
+        assert_eq!(created["auto_scoped"], true);
+        assert!(created.get("memory_md").is_some());
+        let scope = read_scope_json(&project_dir);
         assert_eq!(scope["tenant_id"], "alice");
         assert_eq!(scope["project_id"], "my_cool_repo");
         assert_eq!(scope["interface"], "cli");
-        // Auto-scope must NOT have touched AGENTS.md / CLAUDE.md or
-        // written tenant_scope.json — implicit hooks stay minimal.
         assert!(!project_dir.join("AGENTS.md").exists());
         assert!(!project_dir.join("CLAUDE.md").exists());
         assert!(!project_dir.join(".memd/tenant_scope.json").exists());
         assert!(!project_dir.join(".memd/memory_guardrails.md").exists());
         assert!(project_dir.join("memory.md").exists());
-    }
 
-    #[tokio::test]
-    async fn existing_scope_is_left_alone() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        // Write the full ProjectScopeConfig schema — that's what
-        // `memd init` and our own auto-scope path emit, and what
-        // downstream readers (memory_md::read_project_scope) require.
-        let existing = ProjectScopeConfig {
-            tenant_id: "preexisting".to_string(),
-            project_id: Some("keep_me".to_string()),
-            interface: "cli".to_string(),
-            cli_command: "memd".to_string(),
-            agent_context_output: ".memd/context.md".to_string(),
-            project_dir: dir.path().display().to_string(),
-        };
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            format!("{}\n", serde_json::to_string_pretty(&existing).unwrap()),
-        )
-        .unwrap();
-        let before = std::fs::read_to_string(dir.path().join(".memd/project_scope.json")).unwrap();
-        seed_content(&store, dir.path()).await;
-
-        let result = run_session_start_inner(
+        // 3. Existing scope is left untouched.
+        let existing_dir = tempdir().unwrap();
+        write_scope(existing_dir.path(), "preexisting", "keep_me");
+        let before =
+            std::fs::read_to_string(existing_dir.path().join(".memd/project_scope.json")).unwrap();
+        seed_content(&store, existing_dir.path()).await;
+        let kept = run_session_start_inner(
             &store,
             SessionStartOptions {
-                project_dir: dir.path().to_path_buf(),
+                project_dir: existing_dir.path().to_path_buf(),
             },
             enabled_inputs("would_overwrite"),
         )
         .await
         .unwrap();
-
-        assert_eq!(result["auto_scoped"], false);
-        let after = std::fs::read_to_string(dir.path().join(".memd/project_scope.json")).unwrap();
+        assert_eq!(kept["auto_scoped"], false);
+        let after =
+            std::fs::read_to_string(existing_dir.path().join(".memd/project_scope.json")).unwrap();
         assert_eq!(
             before, after,
             "auto-scope must not overwrite existing scope"
         );
     }
 
-    #[test]
-    fn derive_project_id_handles_punctuation_and_edge_cases() {
-        assert_eq!(
-            derive_project_id(Path::new("/tmp/Foo-Bar.v2"), &owned_by_current_user),
-            "foo_bar_v2"
-        );
-        assert_eq!(
-            derive_project_id(Path::new("/tmp/__weird__"), &owned_by_current_user),
-            "weird"
-        );
-        assert_eq!(
-            derive_project_id(Path::new("/"), &owned_by_current_user),
-            "project"
-        );
-        // `.` resolves to file_name() == None — must fall back, not panic.
-        assert_eq!(
-            derive_project_id(Path::new("."), &owned_by_current_user),
-            "project"
-        );
-        // Non-ASCII chars are dropped (lossy by design, documented).
-        assert_eq!(
-            derive_project_id(Path::new("/tmp/café"), &owned_by_current_user),
-            "caf"
-        );
-    }
+    #[tokio::test]
+    async fn memd_skip_marker_suppresses_auto_init_subdirs_and_worktrees() {
+        let store = MemoryStore::new();
 
-    /// Lay out a main checkout and one linked worktree the way `git worktree
-    /// add` does, without running git. Returns (main checkout, worktree).
-    fn linked_worktree_layout(root: &Path, relative_gitdir: bool) -> (PathBuf, PathBuf) {
-        let main = root.join("My-Repo");
-        let git_dir = main.join(".git");
-        let admin = git_dir.join("worktrees/cc-wt");
-        std::fs::create_dir_all(&admin).unwrap();
-        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
-        let worktree = main.join(".claude/worktrees/cc-20261017-074438-555a");
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::write(
-            admin.join("gitdir"),
-            format!("{}/.git\n", worktree.display()),
+        // 1. Unscoped dir with .memd-skip
+        let d1 = tempdir().unwrap();
+        std::fs::write(d1.path().join(".memd-skip"), "").unwrap();
+        let r1 = run_session_start_inner(
+            &store,
+            SessionStartOptions {
+                project_dir: d1.path().to_path_buf(),
+            },
+            enabled_inputs("alice"),
         )
+        .await
         .unwrap();
-        let target = if relative_gitdir {
-            "../../../.git/worktrees/cc-wt".to_string()
-        } else {
-            admin.display().to_string()
-        };
-        std::fs::write(worktree.join(".git"), format!("gitdir: {target}\n")).unwrap();
-        (main, worktree)
+        assert_eq!(r1["skipped"], "memd_skip_present");
+        assert!(!d1.path().join(".memd/project_scope.json").exists());
+
+        // 2. Initialized dir with .memd-skip preserves scope and memory.md
+        let d2 = tempdir().unwrap();
+        write_scope(d2.path(), "preexisting", "keep_me");
+        let scope_bytes = std::fs::read(d2.path().join(".memd/project_scope.json")).unwrap();
+        std::fs::write(d2.path().join("memory.md"), "keep existing memory\n").unwrap();
+        std::fs::write(d2.path().join(".memd-skip"), "").unwrap();
+        let r2 = run_session_start_inner(
+            &store,
+            SessionStartOptions {
+                project_dir: d2.path().to_path_buf(),
+            },
+            enabled_inputs("ignored"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2["skipped"], "memd_skip_present");
+        assert_eq!(
+            std::fs::read(d2.path().join(".memd/project_scope.json")).unwrap(),
+            scope_bytes
+        );
+        assert_eq!(
+            std::fs::read_to_string(d2.path().join("memory.md")).unwrap(),
+            "keep existing memory\n"
+        );
+
+        // 3. Repo root .memd-skip suppresses unscoped subdir, scoped repo subdir, and subdir scope
+        for case in ["unscoped_repo", "scoped_repo", "scoped_subdir"] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path().join("repo-root");
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            std::fs::write(root.join(".memd-skip"), "").unwrap();
+            let sub = root.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            match case {
+                "scoped_repo" => write_scope(&root, "alice", "repo"),
+                "scoped_subdir" => write_scope(&sub, "alice", "sub_project"),
+                _ => {}
+            }
+            let r = start(&sub).await;
+            assert_eq!(r["skipped"], "memd_skip_present", "case {case}");
+            assert!(!sub.join("memory.md").exists(), "case {case}");
+            if case == "unscoped_repo" {
+                assert!(!root.join(".memd").exists());
+                assert!(!sub.join(".memd").exists());
+            }
+        }
+
+        // 4. Main checkout .memd-skip opts out linked worktrees
+        let wt_tmp = tempdir().unwrap();
+        let (main, worktree) = linked_worktree_at(wt_tmp.path(), false);
+        write_scope(&main, "alice", "repo");
+        std::fs::write(main.join(".memd-skip"), "").unwrap();
+        let r_wt = start(&worktree).await;
+        assert_eq!(r_wt["skipped"], "memd_skip_present");
+        assert!(!worktree.join("memory.md").exists());
+        assert!(!worktree.join(".memd").exists());
     }
 
     #[test]
-    fn derive_project_id_resolves_a_linked_worktree_to_its_main_checkout() {
+    fn derive_project_id_sanitize_and_from_env_cases() {
+        for (path, expected) in [
+            ("/tmp/Foo-Bar.v2", "foo_bar_v2"),
+            ("/tmp/__weird__", "weird"),
+            ("/", "project"),
+            (".", "project"),
+            ("/tmp/café", "caf"),
+        ] {
+            assert_eq!(
+                derive_project_id(Path::new(path), &owned_by_current_user),
+                expected,
+                "path={path}"
+            );
+        }
+
+        // Linked worktrees (absolute and relative gitdir) derive from main checkout.
         for relative in [false, true] {
             let tmp = tempdir().unwrap();
             let (main, worktree) = linked_worktree_layout(tmp.path(), relative);
@@ -1417,10 +1590,8 @@ mod tests {
                 "relative={relative}"
             );
         }
-    }
 
-    #[test]
-    fn derive_project_id_keeps_the_basename_for_plain_repos_and_submodules() {
+        // Plain repo, non-git dir, submodule (no commondir), and broken `.git` keep basename.
         let tmp = tempdir().unwrap();
         let plain = tmp.path().join("Plain-Repo");
         std::fs::create_dir_all(plain.join(".git")).unwrap();
@@ -1436,7 +1607,6 @@ mod tests {
             "scratch"
         );
 
-        // A submodule has a `.git` file but no `commondir`: it is its own project.
         let super_repo = tmp.path().join("super");
         let module_git = super_repo.join(".git/modules/sub");
         std::fs::create_dir_all(&module_git).unwrap();
@@ -1452,7 +1622,6 @@ mod tests {
             "sub_module"
         );
 
-        // A dangling or malformed `.git` file falls back to the basename.
         let broken = tmp.path().join("Broken-Tree");
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join(".git"), "gitdir: /does/not/exist\n").unwrap();
@@ -1460,243 +1629,339 @@ mod tests {
             derive_project_id(&broken, &owned_by_current_user),
             "broken_tree"
         );
-    }
 
-    #[test]
-    fn sanitize_id_caps_length_and_validates_against_tenant_rules() {
-        let huge = "a".repeat(500);
-        let out = sanitize_id(&huge, "fallback");
-        assert!(
-            out.len() <= MAX_AUTO_ID_LEN,
-            "len {} should be capped at {}",
-            out.len(),
-            MAX_AUTO_ID_LEN
-        );
-        // Output of sanitize_id must always satisfy TenantId rules so
-        // it can safely be used as both tenant_id and project_id.
+        // sanitize_id caps length, satisfies TenantId rules, collapses separators.
+        let out = sanitize_id(&"a".repeat(500), "fallback");
+        assert!(out.len() <= MAX_AUTO_ID_LEN);
         assert!(TenantId::validate(&out).is_ok());
-        // Hyphens / dots / spaces collapse to single underscore.
         assert_eq!(sanitize_id("Felix-Schulz", "x"), "felix_schulz");
         assert_eq!(sanitize_id("   ", "fallback"), "fallback");
-    }
 
-    #[test]
-    fn from_env_falls_back_to_user_then_default() {
-        // Pure smoke check on the env precedence chain — we don't
-        // mutate process env (parallel tests share it). Call
-        // and assert the result is non-empty and valid as a tenant.
-        let inputs = AutoScopeInputs::from_env();
-        assert!(!inputs.default_tenant.is_empty());
-        assert!(
-            TenantId::validate(&inputs.default_tenant).is_ok(),
-            "from_env produced an invalid tenant_id: {:?}",
-            inputs.default_tenant
-        );
+        // from_env produces a non-empty valid tenant id.
+        let env_inputs = AutoScopeInputs::from_env();
+        assert!(!env_inputs.default_tenant.is_empty());
+        assert!(TenantId::validate(&env_inputs.default_tenant).is_ok());
     }
 
     #[tokio::test]
-    async fn invalid_existing_scope_is_preserved_with_diagnostic() {
+    async fn legacy_and_invalid_scope_handling() {
         let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        let project_dir = dir.path().join("recover-me");
-        std::fs::create_dir_all(project_dir.join(".memd")).unwrap();
-        let scope_path = project_dir.join(".memd/project_scope.json");
-        let original = b"{not json";
-        std::fs::write(&scope_path, original).unwrap();
 
-        let result = run_session_start_inner(
+        // Invalid project_scope.json, invalid legacy config.json, and legacy missing tenant_id
+        for (name, rel_file, body, diag_needle) in [
+            (
+                "recover-me",
+                ".memd/project_scope.json",
+                b"{not json".as_slice(),
+                "was preserved",
+            ),
+            (
+                "legacy-bad",
+                ".memd/config.json",
+                b"{not legacy json".as_slice(),
+                "was preserved",
+            ),
+            (
+                "legacy-no-tenant",
+                ".memd/config.json",
+                b"{\"project_id\":\"must_not_be_replaced\"}\n".as_slice(),
+                "missing tenant_id",
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let project_dir = dir.path().join(name);
+            std::fs::create_dir_all(project_dir.join(".memd")).unwrap();
+            let file_path = project_dir.join(rel_file);
+            std::fs::write(&file_path, body).unwrap();
+
+            let result = run_session_start_inner(
+                &store,
+                SessionStartOptions {
+                    project_dir: project_dir.clone(),
+                },
+                enabled_inputs("would_mask_routing"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["skipped"], "invalid_project_scope", "case {name}");
+            assert_eq!(result["project_scope"], file_path.display().to_string());
+            assert!(
+                result["diagnostic"].as_str().unwrap().contains(diag_needle),
+                "case {name}: {result}"
+            );
+            assert_eq!(std::fs::read(&file_path).unwrap(), body);
+            if rel_file.ends_with("config.json") {
+                assert!(!project_dir.join(".memd/project_scope.json").exists());
+            }
+            assert!(!project_dir.join("memory.md").exists());
+        }
+
+        // Legacy config.json without scope keys (e.g. wiki-only) is preserved while auto-scoping.
+        let wiki_tmp = tempdir().unwrap();
+        let wiki_dir = wiki_tmp.path().join("wiki-repo");
+        std::fs::create_dir_all(wiki_dir.join(".memd")).unwrap();
+        let wiki_cfg = wiki_dir.join(".memd/config.json");
+        let wiki_body = b"{\n  \"wiki\": {\"outdir\": \"wiki\"}\n}\n";
+        std::fs::write(&wiki_cfg, wiki_body).unwrap();
+        seed_content(&store, &wiki_dir).await;
+        let wiki_res = run_session_start_inner(
             &store,
             SessionStartOptions {
-                project_dir: project_dir.clone(),
+                project_dir: wiki_dir.clone(),
             },
             enabled_inputs("alice"),
         )
         .await
         .unwrap();
+        assert_eq!(wiki_res["auto_scoped"], true);
+        assert_eq!(std::fs::read(&wiki_cfg).unwrap(), wiki_body);
+        assert_eq!(read_scope_json(&wiki_dir)["tenant_id"], "alice");
+        assert_eq!(read_scope_json(&wiki_dir)["project_id"], "wiki_repo");
+        assert!(wiki_dir.join("memory.md").exists());
 
-        assert_eq!(result["skipped"], "invalid_project_scope");
-        assert_eq!(result["project_scope"], scope_path.display().to_string());
-        assert!(result["diagnostic"]
-            .as_str()
-            .unwrap()
-            .contains("was preserved"));
-        assert_eq!(std::fs::read(&scope_path).unwrap(), original);
-        assert!(!project_dir.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn invalid_legacy_scope_is_preserved_without_creating_project_scope() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        let project_dir = dir.path().join("legacy-repo");
-        std::fs::create_dir_all(project_dir.join(".memd")).unwrap();
-        let legacy_path = project_dir.join(".memd/config.json");
-        let project_scope_path = project_dir.join(".memd/project_scope.json");
-        let original = b"{not legacy json";
-        std::fs::write(&legacy_path, original).unwrap();
-
-        let result = run_session_start_inner(
+        // Valid legacy scope is preserved as fallback without writing project_scope.json.
+        let leg_tmp = tempdir().unwrap();
+        let leg_dir = leg_tmp.path().join("legacy-repo");
+        std::fs::create_dir_all(leg_dir.join(".memd")).unwrap();
+        let leg_cfg = leg_dir.join(".memd/config.json");
+        let leg_body = b"{\n  \"tenant_id\": \"legacy_tenant\",\n  \"project_id\": \"legacy_project\",\n  \"wiki\": {\"outdir\": \"wiki\"}\n}\n";
+        std::fs::write(&leg_cfg, leg_body).unwrap();
+        seed_content(&store, &leg_dir).await;
+        let leg_res = run_session_start_inner(
             &store,
             SessionStartOptions {
-                project_dir: project_dir.clone(),
-            },
-            enabled_inputs("would_mask_routing"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result["skipped"], "invalid_project_scope");
-        assert_eq!(result["project_scope"], legacy_path.display().to_string());
-        assert!(result["diagnostic"]
-            .as_str()
-            .unwrap()
-            .contains("was preserved"));
-        assert_eq!(std::fs::read(legacy_path).unwrap(), original);
-        assert!(!project_scope_path.exists());
-        assert!(!project_dir.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn legacy_config_without_scope_is_preserved_while_auto_scoping() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        let project_dir = dir.path().join("wiki-repo");
-        std::fs::create_dir_all(project_dir.join(".memd")).unwrap();
-        let legacy_path = project_dir.join(".memd/config.json");
-        let original = b"{\n  \"wiki\": {\"outdir\": \"wiki\"}\n}\n";
-        std::fs::write(&legacy_path, original).unwrap();
-        seed_content(&store, &project_dir).await;
-
-        let result = run_session_start_inner(
-            &store,
-            SessionStartOptions {
-                project_dir: project_dir.clone(),
-            },
-            enabled_inputs("alice"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result["auto_scoped"], true);
-        assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
-        let scope: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(project_dir.join(".memd/project_scope.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(scope["tenant_id"], "alice");
-        assert_eq!(scope["project_id"], "wiki_repo");
-        assert!(project_dir.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn valid_legacy_scope_is_preserved_as_fallback() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        let project_dir = dir.path().join("legacy-repo");
-        std::fs::create_dir_all(project_dir.join(".memd")).unwrap();
-        let legacy_path = project_dir.join(".memd/config.json");
-        let original = b"{\n  \"tenant_id\": \"legacy_tenant\",\n  \"project_id\": \"legacy_project\",\n  \"wiki\": {\"outdir\": \"wiki\"}\n}\n";
-        std::fs::write(&legacy_path, original).unwrap();
-        seed_content(&store, &project_dir).await;
-
-        let result = run_session_start_inner(
-            &store,
-            SessionStartOptions {
-                project_dir: project_dir.clone(),
+                project_dir: leg_dir.clone(),
             },
             enabled_inputs("would_replace_legacy"),
         )
         .await
         .unwrap();
-
-        assert_eq!(result["auto_scoped"], false);
-        assert_eq!(result["memory_md"]["tenant_id"], "legacy_tenant");
-        assert_eq!(result["memory_md"]["project_id"], "legacy_project");
-        assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
-        assert!(!project_dir.join(".memd/project_scope.json").exists());
-        assert!(project_dir.join("memory.md").exists());
+        assert_eq!(leg_res["auto_scoped"], false);
+        assert_eq!(leg_res["memory_md"]["tenant_id"], "legacy_tenant");
+        assert_eq!(leg_res["memory_md"]["project_id"], "legacy_project");
+        assert_eq!(std::fs::read(&leg_cfg).unwrap(), leg_body);
+        assert!(!leg_dir.join(".memd/project_scope.json").exists());
+        assert!(leg_dir.join("memory.md").exists());
     }
 
     #[tokio::test]
-    async fn legacy_project_without_tenant_remains_invalid() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        let project_dir = dir.path().join("legacy-repo");
-        std::fs::create_dir_all(project_dir.join(".memd")).unwrap();
-        let legacy_path = project_dir.join(".memd/config.json");
-        let original = b"{\"project_id\":\"must_not_be_replaced\"}\n";
-        std::fs::write(&legacy_path, original).unwrap();
-
-        let result = run_session_start_inner(
-            &store,
-            SessionStartOptions {
-                project_dir: project_dir.clone(),
-            },
-            enabled_inputs("would_mask_routing"),
+    async fn legacy_and_invalid_scope_on_subdirectory_walk() {
+        // 1. Valid legacy scope at repo root inherited from subdir without shadowing scope.
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("repo-root");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".memd")).unwrap();
+        std::fs::write(
+            root.join(".memd/config.json"),
+            b"{\"tenant_id\":\"legacy_tenant\",\"project_id\":\"legacy_project\"}\n",
         )
-        .await
         .unwrap();
+        let review = root.join("review");
+        std::fs::create_dir_all(&review).unwrap();
+        let ok = start(&review).await;
+        assert_eq!(ok["auto_scoped"], false);
+        assert_eq!(ok["scope_dir"], root.display().to_string());
+        assert_eq!(ok["memory_md"]["tenant_id"], "legacy_tenant");
+        assert_eq!(ok["memory_md"]["project_id"], "legacy_project");
+        assert!(!root.join(".memd/project_scope.json").exists());
+        assert!(!review.join(".memd").exists());
 
-        assert_eq!(result["skipped"], "invalid_project_scope");
-        assert_eq!(result["project_scope"], legacy_path.display().to_string());
-        assert!(result["diagnostic"]
-            .as_str()
-            .unwrap()
-            .contains("missing tenant_id"));
-        assert_eq!(std::fs::read(&legacy_path).unwrap(), original);
-        assert!(!project_dir.join(".memd/project_scope.json").exists());
-        assert!(!project_dir.join("memory.md").exists());
-    }
+        // 2. Invalid project_scope.json or config.json at repo root stops subdir start.
+        for (rel_file, body) in [
+            (".memd/project_scope.json", b"{not json".as_slice()),
+            (".memd/config.json", b"{not legacy json".as_slice()),
+        ] {
+            let bad_tmp = tempdir().unwrap();
+            let bad_root = bad_tmp.path().join("repo-root");
+            std::fs::create_dir_all(bad_root.join(".git")).unwrap();
+            std::fs::create_dir_all(bad_root.join(".memd")).unwrap();
+            let scope_path = bad_root.join(rel_file);
+            std::fs::write(&scope_path, body).unwrap();
+            let sub = bad_root.join("review");
+            std::fs::create_dir_all(&sub).unwrap();
 
-    #[test]
-    fn auto_scope_create_new_does_not_truncate_existing_file() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        let scope_path = dir.path().join(".memd/project_scope.json");
-        let original = b"created by a concurrent startup\n";
-        std::fs::write(&scope_path, original).unwrap();
-
-        let outcome =
-            maybe_auto_create_scope(dir.path(), dir.path(), &enabled_inputs("alice")).unwrap();
-
-        assert_eq!(outcome, AutoScopeOutcome::AlreadyExists);
-        assert_eq!(std::fs::read(scope_path).unwrap(), original);
-        let names: Vec<_> = std::fs::read_dir(dir.path().join(".memd"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["project_scope.json"], "no temporary file remains");
-    }
-
-    /// Inputs for a user who owns nothing: another user owns every directory.
-    fn inputs_owning_nothing() -> AutoScopeInputs {
-        AutoScopeInputs {
-            owns: Arc::new(|_| false),
-            ..enabled_inputs("alice")
+            let res = start(&sub).await;
+            assert_eq!(res["skipped"], "invalid_project_scope");
+            assert_eq!(res["project_scope"], scope_path.display().to_string());
+            assert_eq!(std::fs::read(&scope_path).unwrap(), body);
+            if rel_file.ends_with("config.json") {
+                assert!(!bad_root.join(".memd/project_scope.json").exists());
+            }
+            assert!(!sub.join(".memd").exists());
+            assert!(!sub.join("memory.md").exists());
         }
     }
 
     #[test]
-    fn a_scope_is_not_planned_in_a_directory_that_another_user_owns() {
+    fn auto_scope_atomic_publish_and_non_truncation() {
+        // Creating a fresh scope leaves no temporary files.
         let dir = tempdir().unwrap();
-
-        let refused = plan_new_scope(dir.path(), dir.path(), &inputs_owning_nothing()).unwrap();
-        assert_eq!(refused.unwrap_err(), AutoScopeOutcome::SkippedNotOwner);
         let outcome =
-            maybe_auto_create_scope(dir.path(), dir.path(), &inputs_owning_nothing()).unwrap();
-        assert_eq!(outcome, AutoScopeOutcome::SkippedNotOwner);
-        assert!(!dir.path().join(".memd").exists());
+            maybe_auto_create_scope(dir.path(), dir.path(), &enabled_inputs("alice")).unwrap();
+        assert_eq!(outcome, AutoScopeOutcome::Created);
+        assert_eq!(entries(&dir.path().join(".memd")), ["project_scope.json"]);
+        assert_eq!(read_scope_json(dir.path())["tenant_id"], "alice");
 
-        // The current user owns the directory: the plan is made.
-        let plan = plan_new_scope(dir.path(), dir.path(), &enabled_inputs("alice")).unwrap();
-        assert!(plan.is_ok());
+        // Concurrent/existing scope is never truncated or replaced.
+        let existing = tempdir().unwrap();
+        std::fs::create_dir_all(existing.path().join(".memd")).unwrap();
+        let scope_path = existing.path().join(".memd/project_scope.json");
+        let original = b"created by a concurrent startup\n";
+        std::fs::write(&scope_path, original).unwrap();
+        let second =
+            maybe_auto_create_scope(existing.path(), existing.path(), &enabled_inputs("alice"))
+                .unwrap();
+        assert_eq!(second, AutoScopeOutcome::AlreadyExists);
+        assert_eq!(std::fs::read(scope_path).unwrap(), original);
+        assert_eq!(
+            entries(&existing.path().join(".memd")),
+            ["project_scope.json"]
+        );
     }
 
     #[test]
-    fn a_scope_that_another_user_owns_is_not_read_from_a_directory() {
-        use crate::cli::scope::tests::owned_below;
-        use std::os::unix::fs::PermissionsExt;
+    fn publish_rename_fallback_creates_and_never_replaces_existing() {
+        let dir = tempdir().unwrap();
+        let unsupported_checked = |from: &Path, to: &Path| {
+            assert!(!to.exists(), "target visible before publish");
+            assert_eq!(std::fs::read(from).unwrap(), b"complete contents\n");
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no hard links",
+            ))
+        };
+        let created = publish_new_file_with(
+            dir.path(),
+            "scope.json",
+            b"complete contents\n",
+            unsupported_checked,
+        )
+        .unwrap();
+        assert_eq!(created, AutoScopeOutcome::Created);
+        assert_eq!(
+            std::fs::read(dir.path().join("scope.json")).unwrap(),
+            b"complete contents\n"
+        );
+        assert_eq!(entries(dir.path()), ["scope.json"]);
 
+        // Second publisher never replaces the existing file.
+        let unsupported = |_: &Path, _: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no hard links",
+            ))
+        };
+        let second =
+            publish_new_file_with(dir.path(), "scope.json", b"second publisher\n", unsupported)
+                .unwrap();
+        assert_eq!(second, AutoScopeOutcome::AlreadyExists);
+        assert_eq!(
+            std::fs::read(dir.path().join("scope.json")).unwrap(),
+            b"complete contents\n"
+        );
+        assert_eq!(entries(dir.path()), ["scope.json"]);
+    }
+
+    #[test]
+    fn publish_rename_fallback_lock_contention_and_timeout() {
+        let unsupported = |_: &Path, _: &Path| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no hard links",
+            ))
+        };
+
+        // 1. Concurrent lock holder publishes first and releases; waiter sees AlreadyExists.
+        let dir = tempdir().unwrap();
+        let lock = dir.path().join(".scope.json.lock");
+        std::fs::write(&lock, b"").unwrap();
+        let other = std::thread::spawn({
+            let dir = dir.path().to_path_buf();
+            let lock = lock.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::fs::write(dir.join("scope.json"), b"other tenant\n").unwrap();
+                std::fs::remove_file(lock).unwrap();
+            }
+        });
+        let outcome =
+            publish_new_file_with(dir.path(), "scope.json", b"our tenant\n", unsupported).unwrap();
+        other.join().unwrap();
+        assert_eq!(outcome, AutoScopeOutcome::AlreadyExists);
+        assert_eq!(
+            std::fs::read(dir.path().join("scope.json")).unwrap(),
+            b"other tenant\n"
+        );
+        assert_eq!(entries(dir.path()), ["scope.json"]);
+
+        // 2. Never-released lock times out cleanly and leaves the foreign lock file intact.
+        let stuck = tempdir().unwrap();
+        std::fs::write(stuck.path().join(".scope.json.lock"), b"").unwrap();
+        let started = std::time::Instant::now();
+        let error =
+            publish_new_file_with(stuck.path(), "scope.json", b"x\n", unsupported).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(error.to_string().contains(".scope.json.lock"), "{error}");
+        assert!(!stuck.path().join("scope.json").exists());
+        assert!(stuck.path().join(".scope.json.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn foreign_owner_refusal_planning_writing_and_session_start() {
+        assert_eq!(
+            skipped_response(&AutoScopeOutcome::SkippedNotOwner),
+            json!({ "skipped": "scope_dir_not_owned" })
+        );
+        assert_eq!(
+            refusal_reason(&AutoScopeOutcome::SkippedNotOwner),
+            "the directory belongs to another user"
+        );
+
+        let dir = tempdir().unwrap();
+        let refused = plan_new_scope(dir.path(), dir.path(), &inputs_owning_nothing()).unwrap();
+        assert_eq!(refused.unwrap_err(), AutoScopeOutcome::SkippedNotOwner);
+        assert_eq!(
+            maybe_auto_create_scope(dir.path(), dir.path(), &inputs_owning_nothing()).unwrap(),
+            AutoScopeOutcome::SkippedNotOwner
+        );
+        assert!(!dir.path().join(".memd").exists());
+        assert!(
+            plan_new_scope(dir.path(), dir.path(), &enabled_inputs("alice"))
+                .unwrap()
+                .is_ok()
+        );
+
+        // Direct NewScope::write into unowned dir writes nothing.
+        let plan = NewScope {
+            tenant_id: "alice".to_string(),
+            project_id: "project".to_string(),
+        };
+        assert_eq!(
+            plan.write(dir.path(), &|_: &Path| false).unwrap(),
+            AutoScopeOutcome::SkippedNotOwner
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // session_start in unowned dir skips and creates neither .memd nor memory.md.
+        let store = MemoryStore::new();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let result = run_session_start_inner(
+            &store,
+            SessionStartOptions {
+                project_dir: project.clone(),
+            },
+            inputs_owning_nothing(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["skipped"], "scope_dir_not_owned");
+        assert!(!project.join(".memd").exists());
+        assert!(!project.join("memory.md").exists());
+    }
+
+    #[test]
+    fn foreign_owner_scope_file_not_read_or_adopted() {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let project = root.join("project");
@@ -1705,42 +1970,28 @@ mod tests {
         let legacy_file = project.join(".memd/config.json");
         std::fs::write(&legacy_file, r#"{"tenant_id":"legacy","project_id":"old"}"#).unwrap();
 
-        // The current user owns everything: the project scope wins.
-        let own = read_scope_at(&project, &owned_by_current_user).unwrap();
-        assert_eq!(own.unwrap().0, "intruder");
-        // Another user owns the scope file: the legacy file is next, and when
-        // another user owns that one too, the directory has no scope.
-        let owns = owned_below(&root, &[&scope_file]);
-        assert_eq!(read_scope_at(&project, &owns).unwrap().unwrap().0, "legacy");
-        let owns = owned_below(&root, &[&scope_file, &legacy_file]);
-        assert!(read_scope_at(&project, &owns).unwrap().is_none());
-        // Another user owns the `.memd` directory, which nobody can read: the
-        // directory has no scope, and the read does not fail.
-        let memd = project.join(".memd");
-        std::fs::set_permissions(&memd, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let owns = owned_below(&root, &[&memd]);
-        let foreign_memd = read_scope_at(&project, &owns);
-        std::fs::set_permissions(&memd, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(foreign_memd.unwrap().is_none());
-    }
-
-    #[test]
-    fn a_first_write_does_not_adopt_a_scope_file_that_another_user_owns() {
-        use crate::cli::scope::tests::owned_below;
-
-        let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let project = root.join("project");
-        write_scope(&project, "intruder", "stolen");
-        let scope_file = project.join(".memd/project_scope.json");
-
-        // The current user owns the file: its ids are used, nothing is planned.
+        // Owned: project_scope wins for read and first-write planning.
+        assert_eq!(
+            read_scope_at(&project, &owned_by_current_user)
+                .unwrap()
+                .unwrap()
+                .0,
+            "intruder"
+        );
         let ((tenant, _), pending) = plan_scope_for_first_write(&project, &enabled_inputs("alice"))
             .unwrap()
             .unwrap();
         assert_eq!(tenant, "intruder");
         assert!(pending.is_none());
-        // Another user owns it: the ids come from the plan for this directory.
+
+        // Foreign project_scope falls back to legacy; both foreign -> None.
+        let owns = owned_below(&root, &[&scope_file]);
+        assert_eq!(read_scope_at(&project, &owns).unwrap().unwrap().0, "legacy");
+        let owns_neither = owned_below(&root, &[&scope_file, &legacy_file]);
+        assert!(read_scope_at(&project, &owns_neither).unwrap().is_none());
+
+        // First write does not adopt foreign scope file.
+        std::fs::remove_file(&legacy_file).unwrap();
         let inputs = AutoScopeInputs {
             owns: Arc::new(owned_below(&root, &[&scope_file])),
             ..enabled_inputs("alice")
@@ -1751,78 +2002,48 @@ mod tests {
         assert_eq!(tenant, "alice");
         assert_eq!(project_id.as_deref(), Some("project"));
         assert_eq!(pending.unwrap().scope_dir(), project);
+
+        // Foreign unreadable `.memd` directory returns None without failing.
+        let memd = project.join(".memd");
+        std::fs::set_permissions(&memd, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let foreign_memd = read_scope_at(&project, &owned_below(&root, &[&memd]));
+        std::fs::set_permissions(&memd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(foreign_memd.unwrap().is_none());
     }
 
-    /// A repository with a `.git` directory and a directory elsewhere, joined
-    /// by a `.memd` symlink in the repository.
-    fn repository_with_a_symlinked_memd(root: &Path) -> (PathBuf, PathBuf) {
-        let repo = root.join("repo");
-        let elsewhere = root.join("elsewhere");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, repo.join(".memd")).unwrap();
-        (repo, elsewhere)
-    }
-
-    #[test]
-    fn a_publish_does_not_write_through_a_symlinked_memd_directory() {
+    #[tokio::test]
+    async fn symlinked_memd_directory_blocked_for_publish_and_session_start() {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (repo, elsewhere) = repository_with_a_symlinked_memd(&root);
 
-        // The symlink is not a scope, so the first write plans a new one.
+        // PendingScope::publish refuses to write through symlinked `.memd`.
         let (_, pending) = plan_scope_for_first_write(&repo, &enabled_inputs("alice"))
             .unwrap()
             .unwrap();
         let error = pending.unwrap().publish().unwrap_err();
-
         assert!(
             error.to_string().contains("belongs to another user"),
             "{error}"
         );
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
-    }
 
-    #[tokio::test]
-    async fn session_start_does_not_write_through_a_symlinked_memd_directory() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (repo, elsewhere) = repository_with_a_symlinked_memd(&root);
-
+        // session_start skips with scope_dir_not_owned and leaves elsewhere empty.
         let result = start(&repo).await;
-
         assert_eq!(result["skipped"], "scope_dir_not_owned");
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         assert!(!repo.join("memory.md").exists());
     }
 
-    #[test]
-    fn a_publish_into_a_directory_that_another_user_owns_writes_nothing() {
-        let dir = tempdir().unwrap();
-        let plan = NewScope {
-            tenant_id: "alice".to_string(),
-            project_id: "project".to_string(),
-        };
-
-        let outcome = plan.write(dir.path(), &|_: &Path| false).unwrap();
-
-        assert_eq!(outcome, AutoScopeOutcome::SkippedNotOwner);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn the_fallback_directory_of_a_publish_must_belong_to_the_user_too() {
-        use crate::cli::scope::tests::owned_below;
-        use std::os::unix::fs::PermissionsExt;
-
+    #[tokio::test]
+    async fn publish_fallback_checks_ownership_and_handles_unwritable_root() {
+        // 1. Fallback directory owned by another user is refused.
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let repo = root.join("repo");
         let sub = repo.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        // The repository root is the user's, but the session directory below
-        // it belongs to another user.
         let inputs = AutoScopeInputs {
             owns: Arc::new(owned_below(&root, &[&sub])),
             ..enabled_inputs("alice")
@@ -1831,274 +2052,153 @@ mod tests {
         let pending = pending.unwrap();
         assert_eq!(pending.scope_dir(), repo);
 
-        // The root cannot be written, so the publish falls back to `sub`.
         std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o555)).unwrap();
         let published = pending.publish();
         std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o755)).unwrap();
-
         assert!(!sub.join(".memd").exists());
-        // A test run by root can write the root, so the fallback is not used.
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         if unsafe { libc::geteuid() } != 0 {
             assert!(published.is_err());
         }
-    }
 
-    #[test]
-    fn the_refusal_of_a_foreign_directory_has_a_json_value_and_a_reason() {
-        assert_eq!(
-            skipped_response(&AutoScopeOutcome::SkippedNotOwner),
-            json!({ "skipped": "scope_dir_not_owned" })
-        );
-        assert_eq!(
-            refusal_reason(&AutoScopeOutcome::SkippedNotOwner),
-            "the directory belongs to another user"
-        );
-    }
+        // 2. Unwritable owned repo root falls back to owned session subdirectory.
+        let tmp = tempdir().unwrap();
+        let locked_root = tmp.path().join("Locked-Repo");
+        std::fs::create_dir_all(locked_root.join(".git")).unwrap();
+        let review = locked_root.join("review");
+        std::fs::create_dir_all(&review).unwrap();
+        std::fs::set_permissions(&locked_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable_anyway = std::fs::create_dir(locked_root.join("probe")).is_ok();
 
-    #[tokio::test]
-    async fn session_start_in_a_directory_that_another_user_owns_skips_and_writes_nothing() {
-        let store = MemoryStore::new();
-        let dir = tempdir().unwrap();
-        let project = dir.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-
-        let result = run_session_start_inner(
-            &store,
-            SessionStartOptions {
-                project_dir: project.clone(),
-            },
-            inputs_owning_nothing(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result["skipped"], "scope_dir_not_owned");
-        assert!(!project.join(".memd").exists());
-        assert!(!project.join("memory.md").exists());
-    }
-
-    fn write_scope(dir: &Path, tenant: &str, project: &str) {
-        std::fs::create_dir_all(dir.join(".memd")).unwrap();
-        let scope = ProjectScopeConfig {
-            tenant_id: tenant.to_string(),
-            project_id: Some(project.to_string()),
-            interface: "cli".to_string(),
-            cli_command: "memd".to_string(),
-            agent_context_output: ".memd/context.md".to_string(),
-            project_dir: dir.display().to_string(),
-        };
-        std::fs::write(
-            dir.join(".memd/project_scope.json"),
-            format!("{}\n", serde_json::to_string_pretty(&scope).unwrap()),
-        )
-        .unwrap();
-    }
-
-    /// Run session-start against a persistent store. An in-memory store makes
-    /// memory.md fall back to a hit-stats cache under the project's `.memd`,
-    /// which would hide whether session-start itself created that directory.
-    async fn start(project_dir: &Path) -> Value {
-        let data = tempdir().unwrap();
-        let store = open_test_store(data.path());
-        seed_content(&store, project_dir).await;
-        start_in(&store, project_dir).await
-    }
-
-    /// Start against an empty store: no project has any stored fact.
-    async fn start_empty(project_dir: &Path) -> Value {
-        let data = tempdir().unwrap();
-        let store = open_test_store(data.path());
-        start_in(&store, project_dir).await
-    }
-
-    /// The tenant and project a start in `dir` would use.
-    fn ids_a_start_would_use(dir: &Path) -> Option<ScopeIds> {
-        let dir = absolutize_project_dir(dir).unwrap();
-        let repository =
-            locate_repository(&dir, canonical_home().as_deref(), &owned_by_current_user);
-        match look_up_scope(&dir, repository.as_ref(), &owned_by_current_user) {
-            ScopeLookup::Found { ids, .. } => Some(ids),
-            ScopeLookup::Missing { id_source, .. } => Some((
-                "alice".to_string(),
-                Some(derive_project_id(&id_source, &owned_by_current_user)),
-            )),
-            ScopeLookup::Invalid { .. } => None,
+        let result = start(&review).await;
+        std::fs::set_permissions(&locked_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !writable_anyway {
+            assert_eq!(result["auto_scoped"], true);
+            assert!(result.get("scope_dir").is_none());
+            assert_eq!(read_scope_json(&review)["project_id"], "locked_repo");
+            assert!(!locked_root.join(".memd").exists());
+            assert!(review.join("memory.md").exists());
         }
     }
 
-    /// Store one fact in the project a start in `dir` would use, so the
-    /// project has content and session-start writes its files.
-    async fn seed_content<S: Store>(store: &S, dir: &Path) {
-        let Some((tenant, project)) = ids_a_start_would_use(dir) else {
-            return; // an invalid scope stops the start before any content check
-        };
-        let mut chunk = MemoryChunk::new(
-            TenantId::new(&tenant).unwrap(),
-            "Seeded fact: this project has stored content.",
-            ChunkType::Summary,
-        );
-        if let Some(project) = project {
-            chunk = chunk.with_project(ProjectId::from(project.as_str()));
-        }
-        store.add(chunk).await.unwrap();
-    }
+    #[tokio::test]
+    async fn unsafe_scope_root_and_home_repo_boundary() {
+        let home = Path::new("/home/someone");
+        assert!(is_unsafe_scope_root(Path::new("/"), Some(home)));
+        assert!(is_unsafe_scope_root(home, Some(home)));
+        assert!(!is_unsafe_scope_root(
+            Path::new("/home/someone/repo"),
+            Some(home)
+        ));
+        assert!(!is_unsafe_scope_root(Path::new("/srv/repo"), None));
 
-    fn open_test_store(data_dir: &Path) -> PersistentStore {
-        PersistentStore::open(PersistentStoreConfig {
-            data_dir: data_dir.to_path_buf(),
-            enable_dense_search: false,
-            enable_hybrid_search: false,
-            backfill_hnsw_on_startup: false,
-            ..Default::default()
-        })
-        .unwrap()
-    }
+        // A repository at home is ignored for subdirectories when home is passed.
+        let tmp = tempdir().unwrap();
+        let fake_home = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(fake_home.join(".git")).unwrap();
+        write_scope(&fake_home, "alice", "home");
+        let sub = fake_home.join("notes");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(locate_repository(&sub, Some(&fake_home), &owned_by_current_user).is_none());
+        let repo = locate_repository(&sub, None, &owned_by_current_user).unwrap();
+        assert!(matches!(
+            look_up_scope(&sub, Some(&repo), &owned_by_current_user),
+            ScopeLookup::Found { .. }
+        ));
 
-    async fn start_in(store: &PersistentStore, project_dir: &Path) -> Value {
-        run_session_start_inner(
-            store,
-            SessionStartOptions {
-                project_dir: project_dir.to_path_buf(),
-            },
-            enabled_inputs("alice"),
-        )
-        .await
-        .unwrap()
-    }
-
-    /// A home that holds a scope file, and a folder below it that is no
-    /// repository and has no scope file of its own.
-    fn home_with_a_scope_and_a_loose_folder(root: &Path) -> (PathBuf, PathBuf) {
-        let home = root.join("home");
-        let folder = home.join("Downloads/My-Folder");
-        std::fs::create_dir_all(&folder).unwrap();
-        write_scope(&home, "home_tenant", "home_project");
-        (home, folder)
-    }
-
-    async fn seed_fact(store: &PersistentStore, tenant: &str, project: &str) {
-        let chunk = MemoryChunk::new(
-            TenantId::new(tenant).unwrap(),
-            "Seeded fact: this project has stored content.",
-            ChunkType::Summary,
-        )
-        .with_project(ProjectId::from(project));
-        store.add(chunk).await.unwrap();
-    }
-
-    /// Start a session in `project_dir` under a test `home`.
-    async fn start_below(store: &PersistentStore, project_dir: &Path, home: &Path) -> Value {
-        run_session_start_inner(
-            store,
-            SessionStartOptions {
-                project_dir: project_dir.to_path_buf(),
-            },
-            AutoScopeInputs {
-                home: Some(home.to_path_buf()),
-                ..enabled_inputs("alice")
-            },
-        )
-        .await
-        .unwrap()
+        // A directory outside any repository gets its own scope without touching parents.
+        let outside = tempdir().unwrap();
+        let project_dir = outside.path().join("plain-dir/inner");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let result = start(&project_dir).await;
+        assert_eq!(result["auto_scoped"], true);
+        assert!(result.get("scope_dir").is_none());
+        assert!(project_dir.join(".memd/project_scope.json").exists());
+        assert!(!outside.path().join("plain-dir/.memd").exists());
     }
 
     #[tokio::test]
-    async fn session_start_in_a_loose_folder_below_home_does_not_use_the_home_scope() {
+    async fn loose_folder_below_home_scoping() {
         let dir = tempdir().unwrap();
-        let (home, folder) =
-            home_with_a_scope_and_a_loose_folder(&dir.path().canonicalize().unwrap());
+        let root = dir.path().canonicalize().unwrap();
+        let (home, folder) = home_with_a_scope_and_a_loose_folder(&root);
         let data = tempdir().unwrap();
         let store = open_test_store(data.path());
-        // The home project has facts. The folder has none.
         seed_fact(&store, "home_tenant", "home_project").await;
 
-        let result = start_below(&store, &folder, &home).await;
-
-        assert_eq!(result["skipped"], "no_stored_facts");
-        assert_eq!(result["tenant_id"], "alice");
-        assert_eq!(result["project_id"], "my_folder");
-        assert!(result.get("scope_dir").is_none(), "{result}");
+        // 1. Loose folder below home does not adopt home's scope.
+        let empty_res = start_below(&store, &folder, &home).await;
+        assert_eq!(empty_res["skipped"], "no_stored_facts");
+        assert_eq!(empty_res["tenant_id"], "alice");
+        assert_eq!(empty_res["project_id"], "my_folder");
+        assert!(empty_res.get("scope_dir").is_none(), "{empty_res}");
         assert!(!folder.join(".memd").exists());
         assert!(!folder.join("memory.md").exists());
-    }
 
-    #[tokio::test]
-    async fn session_start_in_a_loose_folder_with_content_writes_its_own_scope_and_memory_md() {
-        let dir = tempdir().unwrap();
-        let (home, folder) =
-            home_with_a_scope_and_a_loose_folder(&dir.path().canonicalize().unwrap());
-        let data = tempdir().unwrap();
-        let store = open_test_store(data.path());
+        // 2. Even an intermediate scope outside any repo (Downloads) is ignored by session-start.
+        write_scope(&home.join("Downloads"), "mid_tenant", "mid_project");
+        seed_fact(&store, "mid_tenant", "mid_project").await;
+        let mid_res = start_below(&store, &folder, &home).await;
+        assert_eq!(mid_res["skipped"], "no_stored_facts");
+        assert_eq!(mid_res["project_id"], "my_folder");
+
+        // 3. Once the loose folder itself has stored facts, it gets its own scope and memory.md.
         seed_fact(&store, "alice", "my_folder").await;
-
-        let result = start_below(&store, &folder, &home).await;
-
-        assert_eq!(result["auto_scoped"], true);
-        let scope: Value = serde_json::from_str(
-            &std::fs::read_to_string(folder.join(".memd/project_scope.json")).unwrap(),
-        )
-        .unwrap();
+        let own_res = start_below(&store, &folder, &home).await;
+        assert_eq!(own_res["auto_scoped"], true);
+        let scope = read_scope_json(&folder);
         assert_eq!(scope["tenant_id"], "alice");
         assert_eq!(scope["project_id"], "my_folder");
         assert!(folder.join("memory.md").exists());
         assert!(!home.join("memory.md").exists());
-    }
 
-    #[tokio::test]
-    async fn session_start_in_the_home_folder_uses_the_home_scope() {
-        let dir = tempdir().unwrap();
-        let (home, _folder) =
-            home_with_a_scope_and_a_loose_folder(&dir.path().canonicalize().unwrap());
-        let data = tempdir().unwrap();
-        let store = open_test_store(data.path());
-        seed_fact(&store, "home_tenant", "home_project").await;
-
-        let result = start_below(&store, &home, &home).await;
-
-        assert!(result.get("skipped").is_none(), "{result}");
-        assert_eq!(result["auto_scoped"], false);
+        // 4. Starting directly in home uses home's own explicit scope.
+        let home_res = start_below(&store, &home, &home).await;
+        assert!(home_res.get("skipped").is_none(), "{home_res}");
+        assert_eq!(home_res["auto_scoped"], false);
         assert!(home.join("memory.md").exists());
     }
 
     #[tokio::test]
-    async fn session_start_outside_a_repository_looks_only_in_its_own_directory() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (home, folder) = home_with_a_scope_and_a_loose_folder(&root);
-        write_scope(&home.join("Downloads"), "mid_tenant", "mid_project");
-        let data = tempdir().unwrap();
-        let store = open_test_store(data.path());
-        seed_fact(&store, "mid_tenant", "mid_project").await;
+    async fn subdirectory_scope_inheritance_precedence_and_root_creation() {
+        // 1. Unscoped repo creates scope at root when started from nested subdir.
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("Fresh-Repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let deep = root.join("review/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        let created = start(&deep).await;
+        assert_eq!(created["auto_scoped"], true);
+        assert_eq!(created["scope_dir"], root.display().to_string());
+        assert_eq!(read_scope_json(&root)["tenant_id"], "alice");
+        assert_eq!(read_scope_json(&root)["project_id"], "fresh_repo");
+        assert!(!root.join("review/.memd").exists());
+        assert!(!deep.join(".memd").exists());
+        assert!(deep.join("memory.md").exists());
 
-        // Other commands walk up to the scope between the folder and home.
-        // Session-start plans the scope of the folder itself instead.
-        let result = start_below(&store, &folder, &home).await;
+        // 2. Subdirectory inherits repo root scope.
+        let review = root.join("review");
+        let inherited = start(&review).await;
+        assert_eq!(inherited["auto_scoped"], false);
+        assert_eq!(inherited["scope_dir"], root.display().to_string());
+        assert_eq!(inherited["memory_md"]["tenant_id"], "alice");
+        assert_eq!(inherited["memory_md"]["project_id"], "fresh_repo");
+        assert!(!review.join(".memd").exists());
+        assert!(review.join("memory.md").exists());
 
-        assert_eq!(result["skipped"], "no_stored_facts");
-        assert_eq!(result["project_id"], "my_folder");
-    }
-
-    async fn add_unconsolidated_chunks(store: &PersistentStore, project: &str, count: usize) {
-        for index in 0..count {
-            store
-                .add(
-                    MemoryChunk::new(
-                        TenantId::new("alice").unwrap(),
-                        format!(
-                            "Observation {index}: the {project} project uses fact number {index}."
-                        ),
-                        ChunkType::Summary,
-                    )
-                    .with_project(ProjectId::from(project)),
-                )
-                .await
-                .unwrap();
-        }
+        // 3. Nearest ancestor scope overrides repo root scope.
+        let sub = root.join("sub");
+        write_scope(&sub, "alice", "sub_project");
+        let sub_deep = sub.join("deep");
+        std::fs::create_dir_all(&sub_deep).unwrap();
+        let nearest = start(&sub_deep).await;
+        assert_eq!(nearest["scope_dir"], sub.display().to_string());
+        assert_eq!(nearest["memory_md"]["project_id"], "sub_project");
+        assert!(!sub_deep.join(".memd").exists());
     }
 
     #[tokio::test]
-    async fn subdirectory_start_shares_the_repository_dirty_count_and_creates_nothing() {
+    async fn subdirectory_dirty_count_and_consolidation_watermark() {
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("repo-root");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -2110,43 +2210,85 @@ mod tests {
         add_unconsolidated_chunks(&store, "repo", MIN_REGION + 2).await;
 
         let at_root = start_in(&store, &root).await;
-        let in_subdirectory = start_in(&store, &review).await;
-
+        let in_subdir = start_in(&store, &review).await;
         assert_eq!(at_root["dirty_count"], MIN_REGION + 2);
-        assert_eq!(in_subdirectory["dirty_count"], at_root["dirty_count"]);
-        let created: Vec<_> = std::fs::read_dir(&review)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(created, ["memory.md"]);
-    }
+        assert_eq!(in_subdir["dirty_count"], at_root["dirty_count"]);
+        assert_eq!(entries(&review), ["memory.md"]);
 
-    #[tokio::test]
-    async fn subdirectory_start_honours_the_repository_consolidation_watermark() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        write_scope(&root, "alice", "repo");
-        let review = root.join("review");
-        std::fs::create_dir_all(&review).unwrap();
-        let data = tempdir().unwrap();
-        let store = open_test_store(data.path());
-        add_unconsolidated_chunks(&store, "repo", MIN_REGION + 2).await;
+        // Honours the repository consolidation watermark at root.
         std::fs::create_dir_all(root.join(".memd/data")).unwrap();
         std::fs::write(
             root.join(".memd/data/consolidate.state.json"),
             format!("{{\"last_consolidation_ms\": {}}}", i64::MAX / 2),
         )
         .unwrap();
-
-        let result = start_in(&store, &review).await;
-
-        assert_eq!(result["dirty_count"], 0);
+        let after_watermark = start_in(&store, &review).await;
+        assert_eq!(after_watermark["dirty_count"], 0);
         assert!(!review.join(".memd").exists());
     }
 
     #[tokio::test]
-    async fn forged_worktree_pointer_makes_a_directory_its_own_root() {
+    async fn linked_worktree_inherits_main_or_worktree_scope() {
+        // 1. Linked worktree root (inside_main true/false) inherits main checkout scope.
+        for inside_main in [true, false] {
+            let tmp = tempdir().unwrap();
+            let (main, worktree) = linked_worktree_at(tmp.path(), inside_main);
+            write_scope(&main, "custom_tenant", "custom_project");
+
+            let result = start(&worktree).await;
+            assert_eq!(result["auto_scoped"], false, "inside_main={inside_main}");
+            assert_eq!(result["scope_dir"], main.display().to_string());
+            assert_eq!(result["memory_md"]["tenant_id"], "custom_tenant");
+            assert_eq!(result["memory_md"]["project_id"], "custom_project");
+            assert!(!worktree.join(".memd").exists());
+            assert!(worktree.join("memory.md").exists());
+        }
+
+        // 2. Subdirectory of unscoped worktree inherits main checkout scope.
+        let tmp = tempdir().unwrap();
+        let (main, worktree) = linked_worktree_at(tmp.path(), false);
+        write_scope(&main, "custom_tenant", "custom_project");
+        let sub = worktree.join("review");
+        std::fs::create_dir_all(&sub).unwrap();
+        let inherited = start(&sub).await;
+        assert_eq!(inherited["scope_dir"], main.display().to_string());
+        assert_eq!(inherited["memory_md"]["project_id"], "custom_project");
+        assert!(!sub.join(".memd").exists());
+        assert!(!worktree.join(".memd").exists());
+
+        // 3. Subdirectory of scoped worktree inherits worktree scope over main checkout.
+        write_scope(&worktree, "alice", "worktree_project");
+        let overridden = start(&sub).await;
+        assert_eq!(overridden["scope_dir"], worktree.display().to_string());
+        assert_eq!(overridden["memory_md"]["project_id"], "worktree_project");
+        assert!(!sub.join(".memd").exists());
+    }
+
+    #[tokio::test]
+    async fn linked_worktree_with_unscoped_main_creates_scope_at_main() {
+        for inside_main in [true, false] {
+            let tmp = tempdir().unwrap();
+            let (main, worktree) = linked_worktree_at(tmp.path(), inside_main);
+            let sub = worktree.join("review");
+            std::fs::create_dir_all(&sub).unwrap();
+
+            let expected_project = if inside_main { "my_repo" } else { "main_repo" };
+            for dir in [&worktree, &sub] {
+                let result = start(dir).await;
+                assert_eq!(result["scope_dir"], main.display().to_string());
+                assert_eq!(read_scope_json(&main)["project_id"], expected_project);
+                assert!(
+                    !worktree.join(".memd").exists(),
+                    "inside_main={inside_main}"
+                );
+                assert!(!sub.join(".memd").exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_security_forged_or_missing_backpointer() {
+        // 1. Forged worktree pointer cannot hijack victim repo scope.
         let tmp = tempdir().unwrap();
         let victim = tmp.path().join("victim");
         let admin = victim.join(".git/worktrees/x");
@@ -2169,313 +2311,40 @@ mod tests {
 
         assert_eq!(main_checkout_of_linked_worktree(&attacker), None);
         let result = start(&attacker).await;
-
         assert_eq!(result["auto_scoped"], true);
         assert!(result.get("scope_dir").is_none());
         assert_eq!(read_scope_json(&attacker)["project_id"], "attacker");
         assert_eq!(read_scope_json(&victim)["project_id"], "victim_project");
-    }
 
-    #[tokio::test]
-    async fn worktree_without_a_back_pointer_is_not_linked() {
-        let tmp = tempdir().unwrap();
-        let (main, worktree) = linked_worktree_at(tmp.path(), false);
+        // 2. Removing admin gitdir back-pointer unlinks a valid worktree.
+        let wt_tmp = tempdir().unwrap();
+        let (main, worktree) = linked_worktree_at(wt_tmp.path(), false);
         assert_eq!(
             main_checkout_of_linked_worktree(&worktree).as_deref(),
             Some(main.as_path())
         );
-        let admin = main.join(".git/worktrees/sibling-wt");
-        std::fs::remove_file(admin.join("gitdir")).unwrap();
-
+        std::fs::remove_file(main.join(".git/worktrees/sibling-wt/gitdir")).unwrap();
         assert_eq!(main_checkout_of_linked_worktree(&worktree), None);
     }
 
     #[tokio::test]
-    async fn parent_components_do_not_pull_a_directory_into_the_wrong_repository() {
-        let tmp = tempdir().unwrap();
-        let repo = tmp.path().join("b");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        write_scope(&repo, "alice", "repo_b");
-        let other = tmp.path().join("other");
-        std::fs::create_dir_all(&other).unwrap();
-
-        let result = start(&repo.join("../other")).await;
-
-        assert_eq!(result["auto_scoped"], true);
-        assert!(result.get("scope_dir").is_none());
-        assert_eq!(read_scope_json(&other)["project_id"], "other");
-        assert!(other.join("memory.md").exists());
-        assert!(!repo.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn skip_marker_at_the_repository_root_wins_over_a_subdirectory_scope() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::write(root.join(".memd-skip"), "").unwrap();
-        let sub = root.join("sub");
-        write_scope(&sub, "alice", "sub_project");
-
-        let result = start(&sub).await;
-
-        assert_eq!(result["skipped"], "memd_skip_present");
-        assert!(!sub.join("memory.md").exists());
-    }
-
-    #[test]
-    fn auto_scope_publishes_the_complete_file_and_leaves_no_temporary() {
-        let dir = tempdir().unwrap();
-
-        let outcome =
-            maybe_auto_create_scope(dir.path(), dir.path(), &enabled_inputs("alice")).unwrap();
-
-        assert_eq!(outcome, AutoScopeOutcome::Created);
-        let names: Vec<_> = std::fs::read_dir(dir.path().join(".memd"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["project_scope.json"]);
-        assert_eq!(read_scope_json(dir.path())["tenant_id"], "alice");
-    }
-
-    #[tokio::test]
-    async fn unwritable_repository_root_falls_back_to_the_session_directory() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("Locked-Repo");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let review = root.join("review");
-        std::fs::create_dir_all(&review).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let writable_anyway = std::fs::create_dir(root.join("probe")).is_ok();
-
-        let result = start(&review).await;
-
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if writable_anyway {
-            return; // running as a user that ignores directory permissions
-        }
-        assert_eq!(result["auto_scoped"], true);
-        assert!(result.get("scope_dir").is_none());
-        assert_eq!(read_scope_json(&review)["project_id"], "locked_repo");
-        assert!(!root.join(".memd").exists());
-        assert!(review.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn subdirectory_inherits_the_repository_scope() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        write_scope(&root, "alice", "repo");
-        let review = root.join("review");
-        std::fs::create_dir_all(&review).unwrap();
-
-        let result = start(&review).await;
-
-        assert_eq!(result["auto_scoped"], false);
-        assert_eq!(result["scope_dir"], root.display().to_string());
-        assert_eq!(result["memory_md"]["tenant_id"], "alice");
-        assert_eq!(result["memory_md"]["project_id"], "repo");
-        assert!(!review.join(".memd").exists());
-        assert!(review.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn nearest_ancestor_scope_wins_over_the_repository_root() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        write_scope(&root, "alice", "repo");
-        let sub = root.join("sub");
-        write_scope(&sub, "alice", "sub_project");
-        let deep = sub.join("deep");
-        std::fs::create_dir_all(&deep).unwrap();
-
-        let result = start(&deep).await;
-
-        assert_eq!(result["scope_dir"], sub.display().to_string());
-        assert_eq!(result["memory_md"]["project_id"], "sub_project");
-        assert!(!deep.join(".memd").exists());
-    }
-
-    #[tokio::test]
-    async fn subdirectory_of_unscoped_repository_creates_the_scope_at_the_root() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("Fresh-Repo");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let deep = root.join("review/deep");
-        std::fs::create_dir_all(&deep).unwrap();
-
-        let result = start(&deep).await;
-
-        assert_eq!(result["auto_scoped"], true);
-        assert_eq!(result["scope_dir"], root.display().to_string());
-        let scope: Value = serde_json::from_str(
-            &std::fs::read_to_string(root.join(".memd/project_scope.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(scope["tenant_id"], "alice");
-        assert_eq!(scope["project_id"], "fresh_repo");
-        assert!(!root.join("review/.memd").exists());
-        assert!(!deep.join(".memd").exists());
-        assert!(deep.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn invalid_repository_scope_stops_the_subdirectory_start() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join(".memd")).unwrap();
-        let scope_path = root.join(".memd/project_scope.json");
-        std::fs::write(&scope_path, b"{not json").unwrap();
-        let review = root.join("review");
-        std::fs::create_dir_all(&review).unwrap();
-
-        let result = start(&review).await;
-
-        assert_eq!(result["skipped"], "invalid_project_scope");
-        assert_eq!(result["project_scope"], scope_path.display().to_string());
-        assert_eq!(std::fs::read(&scope_path).unwrap(), b"{not json");
-        assert!(!review.join(".memd").exists());
-        assert!(!review.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn skip_marker_at_the_repository_root_suppresses_scope_creation() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::write(root.join(".memd-skip"), "").unwrap();
-        let review = root.join("review");
-        std::fs::create_dir_all(&review).unwrap();
-
-        let result = start(&review).await;
-
-        assert_eq!(result["skipped"], "memd_skip_present");
-        assert!(!root.join(".memd").exists());
-        assert!(!review.join(".memd").exists());
-    }
-
-    #[test]
-    fn unsafe_scope_root_is_the_filesystem_root_or_home() {
-        let home = Path::new("/home/someone");
-        assert!(is_unsafe_scope_root(Path::new("/"), Some(home)));
-        assert!(is_unsafe_scope_root(home, Some(home)));
-        assert!(!is_unsafe_scope_root(
-            Path::new("/home/someone/repo"),
-            Some(home)
-        ));
-        assert!(!is_unsafe_scope_root(Path::new("/srv/repo"), None));
-    }
-
-    #[test]
-    fn a_repository_at_home_is_ignored_for_subdirectories() {
-        let tmp = tempdir().unwrap();
-        let home = tmp.path().canonicalize().unwrap();
-        std::fs::create_dir_all(home.join(".git")).unwrap();
-        write_scope(&home, "alice", "home");
-        let sub = home.join("notes");
-        std::fs::create_dir_all(&sub).unwrap();
-
-        assert!(locate_repository(&sub, Some(&home), &owned_by_current_user).is_none());
-        let repository = locate_repository(&sub, None, &owned_by_current_user).unwrap();
-        assert!(matches!(
-            look_up_scope(&sub, Some(&repository), &owned_by_current_user),
-            ScopeLookup::Found { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn directory_outside_any_repository_gets_its_own_scope() {
-        let tmp = tempdir().unwrap();
-        let project_dir = tmp.path().join("plain-dir/inner");
-        std::fs::create_dir_all(&project_dir).unwrap();
-
-        let result = start(&project_dir).await;
-
-        assert_eq!(result["auto_scoped"], true);
-        assert!(result.get("scope_dir").is_none());
-        assert!(project_dir.join(".memd/project_scope.json").exists());
-        assert!(!tmp.path().join("plain-dir/.memd").exists());
-    }
-
-    #[tokio::test]
-    async fn subdirectory_of_a_linked_worktree_inherits_the_worktree_scope() {
-        let tmp = tempdir().unwrap();
-        let (main, worktree) = linked_worktree_layout(tmp.path(), false);
-        write_scope(&main, "alice", "main_project");
-        write_scope(&worktree, "alice", "worktree_project");
-        let sub = worktree.join("review");
-        std::fs::create_dir_all(&sub).unwrap();
-
-        let result = start(&sub).await;
-
-        assert_eq!(result["scope_dir"], worktree.display().to_string());
-        assert_eq!(result["memory_md"]["project_id"], "worktree_project");
-        assert!(!sub.join(".memd").exists());
-    }
-
-    /// A linked worktree of `Main-Repo`, either inside the main checkout (the
-    /// `cc` layout) or next to it. Returns (main checkout, worktree).
-    fn linked_worktree_at(root: &Path, inside_main: bool) -> (PathBuf, PathBuf) {
-        if inside_main {
-            return linked_worktree_layout(root, false);
-        }
-        let main = root.join("Main-Repo");
-        let admin = main.join(".git/worktrees/sibling-wt");
-        std::fs::create_dir_all(&admin).unwrap();
-        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
-        let worktree = root.join("sibling-wt");
-        std::fs::create_dir_all(&worktree).unwrap();
-        // Real git records the worktree's `.git` file in the admin directory.
-        std::fs::write(
-            admin.join("gitdir"),
-            format!("{}/.git\n", worktree.display()),
-        )
-        .unwrap();
-        std::fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}\n", admin.display()),
-        )
-        .unwrap();
-        (main, worktree)
-    }
-
-    fn read_scope_json(dir: &Path) -> Value {
-        serde_json::from_str(
-            &std::fs::read_to_string(dir.join(".memd/project_scope.json")).unwrap(),
-        )
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn nested_independent_repository_keeps_its_own_scope() {
-        let tmp = tempdir().unwrap();
-        let parent = tmp.path().join("parent");
-        std::fs::create_dir_all(parent.join(".git")).unwrap();
-        write_scope(&parent, "alice", "parent_project");
-        let child = parent.join("vendor/child");
-        std::fs::create_dir_all(child.join(".git")).unwrap();
-
-        let result = start(&child).await;
-
-        assert_eq!(result["auto_scoped"], true);
-        assert!(result.get("scope_dir").is_none());
-        assert_eq!(read_scope_json(&child)["project_id"], "child");
-        assert_eq!(read_scope_json(&parent)["project_id"], "parent_project");
-    }
-
-    #[tokio::test]
-    async fn submodule_keeps_its_own_scope() {
+    async fn nested_independent_repo_and_submodule_keep_own_scope() {
         let tmp = tempdir().unwrap();
         let parent = tmp.path().join("parent");
         let module_git = parent.join(".git/modules/sub");
         std::fs::create_dir_all(&module_git).unwrap();
         write_scope(&parent, "alice", "parent_project");
+
+        // Nested independent git repository.
+        let child = parent.join("vendor/child");
+        std::fs::create_dir_all(child.join(".git")).unwrap();
+        let child_res = start(&child).await;
+        assert_eq!(child_res["auto_scoped"], true);
+        assert!(child_res.get("scope_dir").is_none());
+        assert_eq!(read_scope_json(&child)["project_id"], "child");
+        assert_eq!(read_scope_json(&parent)["project_id"], "parent_project");
+
+        // Submodule (`.git` file pointing into `.git/modules/...`).
         let submodule = parent.join("Sub-Module");
         std::fs::create_dir_all(&submodule).unwrap();
         std::fs::write(
@@ -2483,354 +2352,77 @@ mod tests {
             format!("gitdir: {}\n", module_git.display()),
         )
         .unwrap();
-
-        let result = start(&submodule).await;
-
-        assert_eq!(result["auto_scoped"], true);
-        assert!(result.get("scope_dir").is_none());
+        let sub_res = start(&submodule).await;
+        assert_eq!(sub_res["auto_scoped"], true);
+        assert!(sub_res.get("scope_dir").is_none());
         assert_eq!(read_scope_json(&submodule)["project_id"], "sub_module");
     }
 
     #[tokio::test]
-    async fn linked_worktree_root_inherits_the_main_checkout_scope() {
-        for inside_main in [true, false] {
-            let tmp = tempdir().unwrap();
-            let (main, worktree) = linked_worktree_at(tmp.path(), inside_main);
-            write_scope(&main, "custom_tenant", "custom_project");
-
-            let result = start(&worktree).await;
-
-            assert_eq!(result["auto_scoped"], false, "inside_main={inside_main}");
-            assert_eq!(result["scope_dir"], main.display().to_string());
-            assert_eq!(result["memory_md"]["tenant_id"], "custom_tenant");
-            assert_eq!(result["memory_md"]["project_id"], "custom_project");
-            assert!(!worktree.join(".memd").exists());
-            assert!(worktree.join("memory.md").exists());
-        }
-    }
-
-    #[tokio::test]
-    async fn linked_worktree_with_unscoped_main_creates_the_scope_at_the_main_checkout() {
-        for inside_main in [true, false] {
-            let tmp = tempdir().unwrap();
-            let (main, worktree) = linked_worktree_at(tmp.path(), inside_main);
-            let sub = worktree.join("review");
-            std::fs::create_dir_all(&sub).unwrap();
-
-            let expected_project = if inside_main { "my_repo" } else { "main_repo" };
-            for dir in [&worktree, &sub] {
-                let result = start(dir).await;
-                assert_eq!(result["scope_dir"], main.display().to_string());
-                assert_eq!(read_scope_json(&main)["project_id"], expected_project);
-                assert!(
-                    !worktree.join(".memd").exists(),
-                    "inside_main={inside_main}"
-                );
-                assert!(!sub.join(".memd").exists());
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn subdirectory_of_an_unscoped_worktree_inherits_the_main_checkout_scope() {
+    async fn path_resolution_parent_components_symlinks_and_repo_dir() {
+        // 1. `..` components resolve cleanly without pulling into wrong repo.
         let tmp = tempdir().unwrap();
-        let (main, worktree) = linked_worktree_at(tmp.path(), false);
-        write_scope(&main, "custom_tenant", "custom_project");
-        let sub = worktree.join("review");
-        std::fs::create_dir_all(&sub).unwrap();
-
-        let result = start(&sub).await;
-
-        assert_eq!(result["scope_dir"], main.display().to_string());
-        assert_eq!(result["memory_md"]["project_id"], "custom_project");
-        assert!(!sub.join(".memd").exists());
-        assert!(!worktree.join(".memd").exists());
-    }
-
-    #[tokio::test]
-    async fn legacy_scope_on_the_walk_is_inherited_without_a_shadowing_scope() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join(".memd")).unwrap();
-        std::fs::write(
-            root.join(".memd/config.json"),
-            b"{\"tenant_id\":\"legacy_tenant\",\"project_id\":\"legacy_project\"}\n",
-        )
-        .unwrap();
-        let review = root.join("review");
-        std::fs::create_dir_all(&review).unwrap();
-
-        let result = start(&review).await;
-
-        assert_eq!(result["auto_scoped"], false);
-        assert_eq!(result["scope_dir"], root.display().to_string());
-        assert_eq!(result["memory_md"]["tenant_id"], "legacy_tenant");
-        assert_eq!(result["memory_md"]["project_id"], "legacy_project");
-        assert!(!root.join(".memd/project_scope.json").exists());
-        assert!(!review.join(".memd").exists());
-    }
-
-    #[tokio::test]
-    async fn invalid_legacy_scope_on_the_walk_stops_the_start() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join(".memd")).unwrap();
-        let legacy_path = root.join(".memd/config.json");
-        std::fs::write(&legacy_path, b"{not legacy json").unwrap();
-        let review = root.join("review");
-        std::fs::create_dir_all(&review).unwrap();
-
-        let result = start(&review).await;
-
-        assert_eq!(result["skipped"], "invalid_project_scope");
-        assert_eq!(result["project_scope"], legacy_path.display().to_string());
-        assert!(!root.join(".memd/project_scope.json").exists());
-        assert!(!review.join(".memd").exists());
-    }
-
-    #[tokio::test]
-    async fn skip_marker_opts_out_the_whole_repository_even_with_a_scope() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().join("repo-root");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        write_scope(&root, "alice", "repo");
-        std::fs::write(root.join(".memd-skip"), "").unwrap();
-        let review = root.join("review");
-        std::fs::create_dir_all(&review).unwrap();
-
-        let result = start(&review).await;
-
-        assert_eq!(result["skipped"], "memd_skip_present");
-        assert!(!review.join("memory.md").exists());
-    }
-
-    #[tokio::test]
-    async fn skip_marker_in_the_main_checkout_opts_out_its_linked_worktrees() {
-        let tmp = tempdir().unwrap();
-        let (main, worktree) = linked_worktree_at(tmp.path(), false);
-        write_scope(&main, "alice", "repo");
-        std::fs::write(main.join(".memd-skip"), "").unwrap();
-
-        let result = start(&worktree).await;
-
-        assert_eq!(result["skipped"], "memd_skip_present");
-        assert!(!worktree.join("memory.md").exists());
-        assert!(!worktree.join(".memd").exists());
-    }
-
-    #[tokio::test]
-    async fn symlink_in_the_project_dir_resolves_like_the_kernel_does() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let repo = root.join("b/repo");
+        let repo = tmp.path().join("b");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join("sub")).unwrap();
-        std::fs::create_dir_all(repo.join("src")).unwrap();
         write_scope(&repo, "alice", "repo_b");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let res = start(&repo.join("../other")).await;
+        assert_eq!(res["auto_scoped"], true);
+        assert!(res.get("scope_dir").is_none());
+        assert_eq!(read_scope_json(&other)["project_id"], "other");
+        assert!(other.join("memory.md").exists());
+        assert!(!repo.join("memory.md").exists());
+
+        // 2. Symlink + `..` follows kernel resolution (`a/link/../src` -> `b/repo/src`).
+        let sym_tmp = tempdir().unwrap();
+        let root = sym_tmp.path().canonicalize().unwrap();
+        let b_repo = root.join("b/repo");
+        std::fs::create_dir_all(b_repo.join(".git")).unwrap();
+        std::fs::create_dir_all(b_repo.join("sub")).unwrap();
+        std::fs::create_dir_all(b_repo.join("src")).unwrap();
+        write_scope(&b_repo, "alice", "repo_b");
         std::fs::create_dir_all(root.join("a")).unwrap();
-        std::os::unix::fs::symlink(repo.join("sub"), root.join("a/link")).unwrap();
-
-        // `a/link/../src` is `b/repo/src`. Lexically it would be `a/src`.
-        let result = start(&root.join("a/link/../src")).await;
-
-        assert_eq!(result["scope_dir"], repo.display().to_string());
-        assert_eq!(result["memory_md"]["project_id"], "repo_b");
-        assert!(repo.join("src/memory.md").exists());
+        std::os::unix::fs::symlink(b_repo.join("sub"), root.join("a/link")).unwrap();
+        let sym_res = start(&root.join("a/link/../src")).await;
+        assert_eq!(sym_res["scope_dir"], b_repo.display().to_string());
+        assert_eq!(sym_res["memory_md"]["project_id"], "repo_b");
+        assert!(b_repo.join("src/memory.md").exists());
         assert!(!root.join("a/src").exists());
-    }
 
-    #[test]
-    fn publish_falls_back_to_rename_when_hard_links_are_unsupported() {
-        let dir = tempdir().unwrap();
-        let unsupported = |from: &Path, to: &Path| {
-            // The target must not exist, and the temporary holds every byte.
-            assert!(!to.exists(), "target visible before publish");
-            assert_eq!(std::fs::read(from).unwrap(), b"complete contents\n");
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "no hard links",
-            ))
-        };
-
-        let outcome = publish_new_file_with(
-            dir.path(),
-            "scope.json",
-            b"complete contents\n",
-            unsupported,
-        )
-        .unwrap();
-
-        assert_eq!(outcome, AutoScopeOutcome::Created);
-        assert_eq!(
-            std::fs::read(dir.path().join("scope.json")).unwrap(),
-            b"complete contents\n"
-        );
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["scope.json"], "no temporary file remains");
-    }
-
-    #[test]
-    fn publish_fallback_never_replaces_an_existing_file() {
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("scope.json"), b"first publisher\n").unwrap();
-        let unsupported = |_: &Path, _: &Path| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "no hard links",
-            ))
-        };
-
-        let outcome =
-            publish_new_file_with(dir.path(), "scope.json", b"second publisher\n", unsupported)
-                .unwrap();
-
-        assert_eq!(outcome, AutoScopeOutcome::AlreadyExists);
-        assert_eq!(
-            std::fs::read(dir.path().join("scope.json")).unwrap(),
-            b"first publisher\n"
-        );
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["scope.json"]);
-    }
-
-    #[test]
-    fn rename_fallback_never_replaces_a_file_published_between_check_and_rename() {
-        let dir = tempdir().unwrap();
-        let lock = dir.path().join(".scope.json.lock");
-        // Another process holds the publication lock, then publishes its own
-        // scope and releases the lock. Our check and rename run under the lock,
-        // so they must see that file.
-        std::fs::write(&lock, b"").unwrap();
-        let other = std::thread::spawn({
-            let dir = dir.path().to_path_buf();
-            let lock = lock.clone();
-            move || {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                std::fs::write(dir.join("scope.json"), b"other tenant\n").unwrap();
-                std::fs::remove_file(lock).unwrap();
-            }
-        });
-        let unsupported = |_: &Path, _: &Path| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "no hard links",
-            ))
-        };
-
-        let outcome =
-            publish_new_file_with(dir.path(), "scope.json", b"our tenant\n", unsupported).unwrap();
-        other.join().unwrap();
-
-        assert_eq!(outcome, AutoScopeOutcome::AlreadyExists);
-        assert_eq!(
-            std::fs::read(dir.path().join("scope.json")).unwrap(),
-            b"other tenant\n"
-        );
-        assert_eq!(
-            entries(dir.path()),
-            ["scope.json"],
-            "no lock or temporary file"
-        );
-    }
-
-    #[test]
-    fn rename_fallback_gives_up_on_a_lock_that_is_never_released() {
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join(".scope.json.lock"), b"").unwrap();
-        let unsupported = |_: &Path, _: &Path| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "no hard links",
-            ))
-        };
-
-        let started = std::time::Instant::now();
-        let error =
-            publish_new_file_with(dir.path(), "scope.json", b"x\n", unsupported).unwrap_err();
-
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        assert!(error.to_string().contains(".scope.json.lock"), "{error}");
-        assert!(!dir.path().join("scope.json").exists());
-        // A lock this call did not create is left for its owner.
-        assert!(dir.path().join(".scope.json.lock").exists());
-    }
-
-    #[test]
-    fn repo_dir_is_the_active_checkout_below_its_root_only() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let (main, worktree) = linked_worktree_at(&root, false);
-        let sub = worktree.join("review");
-        std::fs::create_dir_all(&sub).unwrap();
-        let plain = root.join("plain-repo");
+        // 3. repo_dir_for returns active checkout below root only.
+        let rd_tmp = tempdir().unwrap();
+        let rd_root = rd_tmp.path().canonicalize().unwrap();
+        let (main, worktree) = linked_worktree_at(&rd_root, false);
+        let wt_sub = worktree.join("review");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        let plain = rd_root.join("plain-repo");
         std::fs::create_dir_all(plain.join(".git")).unwrap();
         std::fs::create_dir_all(plain.join("sub")).unwrap();
 
-        // A linked worktree uses its own root, not the main checkout.
-        let repository = locate_repository(&sub, None, &owned_by_current_user);
+        let wt_repo = locate_repository(&wt_sub, None, &owned_by_current_user);
         assert_eq!(
-            repo_dir_for(&sub, repository.as_ref()).as_deref(),
+            repo_dir_for(&wt_sub, wt_repo.as_ref()).as_deref(),
             Some(worktree.as_path())
         );
         assert_ne!(
             Some(main.as_path()),
-            repo_dir_for(&sub, repository.as_ref()).as_deref()
+            repo_dir_for(&wt_sub, wt_repo.as_ref()).as_deref()
         );
-        // At the worktree root itself there is no separate repository dir.
-        let at_root = locate_repository(&worktree, None, &owned_by_current_user);
-        assert_eq!(repo_dir_for(&worktree, at_root.as_ref()), None);
-        // A plain repository below its root, and outside any repository.
+        let at_wt_root = locate_repository(&worktree, None, &owned_by_current_user);
+        assert_eq!(repo_dir_for(&worktree, at_wt_root.as_ref()), None);
         let sub_plain = plain.join("sub");
-        let repository = locate_repository(&sub_plain, None, &owned_by_current_user);
+        let plain_repo = locate_repository(&sub_plain, None, &owned_by_current_user);
         assert_eq!(
-            repo_dir_for(&sub_plain, repository.as_ref()).as_deref(),
+            repo_dir_for(&sub_plain, plain_repo.as_ref()).as_deref(),
             Some(plain.as_path())
         );
-        assert_eq!(repo_dir_for(&root, None), None);
-    }
-
-    fn repository_with_subdirectory(root: &Path) -> (PathBuf, PathBuf) {
-        let repo = root.join("Fresh-Repo");
-        let sub = repo.join("review");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        (repo, sub)
-    }
-
-    fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
-        let mut names: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        names.sort();
-        names
+        assert_eq!(repo_dir_for(&rd_root, None), None);
     }
 
     #[tokio::test]
-    async fn unscoped_repository_without_stored_facts_gets_no_files() {
-        let tmp = tempdir().unwrap();
-        let (repo, sub) = repository_with_subdirectory(tmp.path());
-
-        let result = start_empty(&sub).await;
-
-        assert_eq!(result["skipped"], "no_stored_facts");
-        assert_eq!(result["tenant_id"], "alice");
-        assert_eq!(result["project_id"], "fresh_repo");
-        assert!(result.get("memory_md").is_none());
-        assert_eq!(entries(&repo), [".git", "review"]);
-        assert_eq!(entries(&sub), Vec::<std::ffi::OsString>::new());
-    }
-
-    #[tokio::test]
-    async fn first_stored_fact_makes_session_start_create_the_scope_and_memory_md() {
+    async fn content_gating_empty_and_first_fact_transitions() {
+        // 1. Unscoped repo with no facts creates nothing; adding first fact creates scope + memory.md.
         let tmp = tempdir().unwrap();
         let (repo, sub) = repository_with_subdirectory(tmp.path());
         let data = tempdir().unwrap();
@@ -2838,34 +2430,35 @@ mod tests {
 
         let before = start_in(&store, &sub).await;
         assert_eq!(before["skipped"], "no_stored_facts");
+        assert_eq!(before["tenant_id"], "alice");
+        assert_eq!(before["project_id"], "fresh_repo");
+        assert!(before.get("memory_md").is_none());
+        assert_eq!(entries(&repo), [".git", "review"]);
+        assert_eq!(entries(&sub), Vec::<std::ffi::OsString>::new());
+
         add_unconsolidated_chunks(&store, "fresh_repo", 1).await;
         let after = start_in(&store, &sub).await;
-
         assert_eq!(after["auto_scoped"], true);
         assert_eq!(after["scope_dir"], repo.display().to_string());
         assert_eq!(read_scope_json(&repo)["project_id"], "fresh_repo");
         assert!(sub.join("memory.md").exists());
         assert!(!sub.join(".memd").exists());
-    }
 
-    #[tokio::test]
-    async fn existing_scope_with_an_empty_project_writes_no_memory_md() {
-        let tmp = tempdir().unwrap();
-        let (repo, sub) = repository_with_subdirectory(tmp.path());
-        write_scope(&repo, "alice", "empty_project");
-        std::fs::write(sub.join("memory.md"), "keep existing memory\n").unwrap();
-
-        let result = start_empty(&sub).await;
-
-        assert_eq!(result["skipped"], "no_stored_facts");
-        assert_eq!(result["tenant_id"], "alice");
-        assert_eq!(result["project_id"], "empty_project");
-        assert_eq!(result["scope_dir"], repo.display().to_string());
+        // 2. Existing scope with empty project preserves existing memory.md and writes no new one.
+        let empty_tmp = tempdir().unwrap();
+        let (empty_repo, empty_sub) = repository_with_subdirectory(empty_tmp.path());
+        write_scope(&empty_repo, "alice", "empty_project");
+        std::fs::write(empty_sub.join("memory.md"), "keep existing memory\n").unwrap();
+        let res = start_empty(&empty_sub).await;
+        assert_eq!(res["skipped"], "no_stored_facts");
+        assert_eq!(res["tenant_id"], "alice");
+        assert_eq!(res["project_id"], "empty_project");
+        assert_eq!(res["scope_dir"], empty_repo.display().to_string());
         assert_eq!(
-            std::fs::read_to_string(sub.join("memory.md")).unwrap(),
+            std::fs::read_to_string(empty_sub.join("memory.md")).unwrap(),
             "keep existing memory\n"
         );
-        let fresh = repo.join("fresh");
+        let fresh = empty_repo.join("fresh");
         std::fs::create_dir_all(&fresh).unwrap();
         let again = start_empty(&fresh).await;
         assert_eq!(again["skipped"], "no_stored_facts");
@@ -2873,56 +2466,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_experience_case_counts_as_stored_content() {
-        assert_case_counts_as_content(false).await;
-    }
+    async fn experience_case_counts_as_stored_content() {
+        for compact in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (repo, sub) = repository_with_subdirectory(tmp.path());
+            write_scope(&repo, "alice", "case_project");
+            let data = tempdir().unwrap();
+            let store = open_test_store(data.path());
+            let case = CaseFile::parse(
+                json!({
+                    "problem": "startup is slow",
+                    "symptoms": ["slow startup"],
+                    "failed": ["restarted the daemon"],
+                    "fix": "Apply the case_project workaround before launching.",
+                    "check": {"method": "observed", "result": "startup took under a second"},
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+            record_case(
+                &store,
+                ExperienceContext {
+                    tenant_id: TenantId::new("alice").unwrap(),
+                    project_id: ProjectId::from("case_project"),
+                    agent_id: Some("session-start-test".to_string()),
+                    session_id: None,
+                    observed_at_ms: Some(1_800_000_000_000),
+                    provenance: Default::default(),
+                },
+                case,
+                None,
+                compact,
+            )
+            .await
+            .unwrap();
 
-    #[tokio::test]
-    async fn a_compact_experience_case_counts_as_stored_content() {
-        assert_case_counts_as_content(true).await;
-    }
-
-    async fn assert_case_counts_as_content(compact: bool) {
-        use crate::experience::{record_case, CaseFile, ExperienceContext};
-
-        let tmp = tempdir().unwrap();
-        let (repo, sub) = repository_with_subdirectory(tmp.path());
-        write_scope(&repo, "alice", "case_project");
-        let data = tempdir().unwrap();
-        let store = open_test_store(data.path());
-        let case = CaseFile::parse(
-            json!({
-                "problem": "startup is slow",
-                "symptoms": ["slow startup"],
-                "failed": ["restarted the daemon"],
-                "fix": "Apply the case_project workaround before launching.",
-                "check": {"method": "observed", "result": "startup took under a second"},
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
-        record_case(
-            &store,
-            ExperienceContext {
-                tenant_id: TenantId::new("alice").unwrap(),
-                project_id: ProjectId::from("case_project"),
-                agent_id: Some("session-start-test".to_string()),
-                session_id: None,
-                observed_at_ms: Some(1_800_000_000_000),
-                provenance: Default::default(),
-            },
-            case,
-            None,
-            compact,
-        )
-        .await
-        .unwrap();
-
-        let result = start_in(&store, &sub).await;
-
-        assert!(result.get("skipped").is_none(), "{result}");
-        assert!(sub.join("memory.md").exists());
+            let result = start_in(&store, &sub).await;
+            assert!(
+                result.get("skipped").is_none(),
+                "compact={compact}: {result}"
+            );
+            assert!(sub.join("memory.md").exists(), "compact={compact}");
+        }
     }
 
     #[tokio::test]
@@ -2972,20 +2558,7 @@ mod tests {
                 rendered: true,
             }],
         );
-        std::fs::create_dir_all(project.path().join(".memd")).unwrap();
-        let scope = ProjectScopeConfig {
-            tenant_id: tenant.to_string(),
-            project_id: Some(project_id.to_string()),
-            interface: "cli".to_string(),
-            cli_command: "memd".to_string(),
-            agent_context_output: ".memd/context.md".to_string(),
-            project_dir: project.path().display().to_string(),
-        };
-        std::fs::write(
-            project.path().join(".memd/project_scope.json"),
-            format!("{}\n", serde_json::to_string_pretty(&scope).unwrap()),
-        )
-        .unwrap();
+        write_scope(project.path(), tenant.as_str(), project_id);
         drop(store);
         config.read_only = true;
         let store = PersistentStore::open(config).unwrap();

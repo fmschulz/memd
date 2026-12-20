@@ -318,7 +318,8 @@ pub(crate) fn mark_rebuilding(data_dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// `prepare_model` for a model whose files load.
+    const CACHE_HEADER_LEN: u64 = 24;
+
     fn prepare_loadable(
         data_dir: &Path,
         model: CandleModel,
@@ -326,31 +327,6 @@ mod tests {
         backfill: bool,
     ) -> Result<bool> {
         prepare_model(data_dir, model, read_only, backfill, || Ok(()))
-    }
-
-    #[test]
-    fn mark_rebuilding_moves_only_a_current_or_unmarked_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let revision = EMBEDDING_REVISION;
-        let marker = || fs::read_to_string(marker_path(dir.path())).unwrap();
-
-        mark_rebuilding(dir.path()).unwrap();
-        assert_eq!(marker().trim(), format!("{revision} rebuilding"));
-        // Already rebuilding: the writer that finds it has nothing to add.
-        mark_rebuilding(dir.path()).unwrap();
-        assert_eq!(marker().trim(), format!("{revision} rebuilding"));
-        // The next writer open resumes it; a finished rebuild is current again.
-        assert!(prepare(dir.path()).unwrap());
-        mark_current(dir.path()).unwrap();
-        mark_rebuilding(dir.path()).unwrap();
-        assert_eq!(marker().trim(), format!("{revision} rebuilding"));
-
-        // A marker of another revision is left to the next writer open: it
-        // discards the old vectors and re-embeds every chunk, which covers
-        // the chunks this call would have recorded.
-        write_marker(dir.path(), "0").unwrap();
-        mark_rebuilding(dir.path()).unwrap();
-        assert_eq!(marker().trim(), "0");
     }
 
     fn seed_model_vectors(data_dir: &Path, dimension: usize) -> PathBuf {
@@ -362,346 +338,9 @@ mod tests {
         index
     }
 
-    #[test]
-    fn bge_small_rejects_same_dimension_model_and_preserves_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = seed_model_vectors(dir.path(), 384);
-        let before = fs::read(index.join("embeddings.bin")).unwrap();
-        let error = prepare_loadable(dir.path(), CandleModel::BgeSmall, false, false).unwrap_err();
-        assert!(error.to_string().contains("all-MiniLM-L6-v2"));
-        assert!(error.to_string().contains("bge-small-en-v1.5"));
-        assert!(error
-            .to_string()
-            .contains("MEMD_BACKFILL_HNSW_ON_STARTUP=1"));
-        assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), before);
-        assert!(!dir.path().join("embedding_model").exists());
-        // Read-only opens refuse the switch even with the opt-in.
-        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, true, true).is_err());
-        assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), before);
-    }
-
-    #[test]
-    fn bge_small_rebuild_clears_all_tenant_caches_and_resumes() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = seed_model_vectors(dir.path(), 384);
-        let second = dir.path().join("tenants/second/warm_index");
-        fs::create_dir_all(&second).unwrap();
-        fs::copy(index.join("embeddings.bin"), second.join("embeddings.bin")).unwrap();
-        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, false, true).unwrap());
-        assert!(!index.exists());
-        assert!(!second.exists());
-        assert!(fs::read_to_string(dir.path().join("embedding_model"))
-            .unwrap()
-            .contains("bge-small-en-v1.5 rebuilding"));
-        let rebuilt = seed_model_vectors(dir.path(), 384);
-        // A restart continues the new model's partial cache, without another opt-in.
-        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, false, false).unwrap());
-        assert!(rebuilt.join("embeddings.bin").exists());
-        mark_model_current(dir.path(), CandleModel::BgeSmall).unwrap();
-        assert!(!prepare_loadable(dir.path(), CandleModel::BgeSmall, false, false).unwrap());
-        // Cached vectors must never be reused in the reverse direction either.
-        assert!(prepare_loadable(dir.path(), CandleModel::MiniLm, false, false).is_err());
-    }
-
-    #[test]
-    fn bge_small_model_marker_infers_existing_models_on_writer_open_only() {
-        for (dimension, model) in [(384, CandleModel::MiniLm), (768, CandleModel::BgeBase)] {
-            let dir = tempfile::tempdir().unwrap();
-            let index = seed_model_vectors(dir.path(), dimension);
-            assert!(!prepare_loadable(dir.path(), model, true, false).unwrap());
-            assert!(!dir.path().join("embedding_model").exists());
-            assert!(!prepare_loadable(dir.path(), model, false, false).unwrap());
-            assert_eq!(
-                fs::read_to_string(dir.path().join("embedding_model"))
-                    .unwrap()
-                    .trim(),
-                model.hf_id()
-            );
-            assert!(index.join("embeddings.bin").exists());
-        }
-    }
-
-    #[test]
-    fn bge_small_interrupted_reset_cannot_load_surviving_old_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let old = seed_model_vectors(dir.path(), 384);
-        write_named_marker(
-            dir.path(),
-            MODEL_MARKER_FILE,
-            &format!("{} resetting", CandleModel::BgeSmall.hf_id()),
-        )
-        .unwrap();
-        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, true, false).is_err());
-        assert!(old.exists());
-        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, false, false).unwrap());
-        assert!(!old.exists());
-    }
-
-    #[test]
-    fn bge_small_cannot_mark_a_store_when_tenant_scan_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("tenants"), b"not a tenant directory").unwrap();
-        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, false, true).is_err());
-        assert!(!dir.path().join(MODEL_MARKER_FILE).exists());
-    }
-
-    /// A store that records `model` and holds one dense index of `dimension`.
     fn seed_marked_store(data_dir: &Path, model: CandleModel, dimension: usize) -> PathBuf {
         write_named_marker(data_dir, MODEL_MARKER_FILE, model.hf_id()).unwrap();
         seed_model_vectors(data_dir, dimension)
-    }
-
-    fn model_marker(data_dir: &Path) -> String {
-        fs::read_to_string(data_dir.join(MODEL_MARKER_FILE)).unwrap()
-    }
-
-    fn never_loaded() -> Result<()> {
-        panic!("the model must not load on this path")
-    }
-
-    #[test]
-    fn new_store_records_no_model_and_the_lookup_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(recorded_embedding_model(dir.path()).unwrap(), None);
-        // A tenant without dense vectors does not count as a recorded model.
-        fs::create_dir_all(dir.path().join("tenants/test/segments")).unwrap();
-        assert_eq!(recorded_embedding_model(dir.path()).unwrap(), None);
-        assert!(!dir.path().join(MODEL_MARKER_FILE).exists());
-    }
-
-    #[test]
-    fn marked_store_resolves_its_model_and_opens_untouched() {
-        for model in [CandleModel::MiniLm, CandleModel::BgeSmall] {
-            let dir = tempfile::tempdir().unwrap();
-            let index = seed_marked_store(dir.path(), model, 384);
-            let vectors = fs::read(index.join("embeddings.bin")).unwrap();
-            let marker = model_marker(dir.path());
-
-            let resolved = recorded_embedding_model(dir.path()).unwrap().unwrap();
-            assert_eq!(resolved, model);
-            // Same open a flagless command makes: writable, no opt-in, no load.
-            assert!(!prepare_model(dir.path(), resolved, false, false, never_loaded).unwrap());
-
-            assert_eq!(model_marker(dir.path()), marker);
-            assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), vectors);
-        }
-    }
-
-    #[test]
-    fn marker_state_suffix_does_not_change_the_resolved_model() {
-        for state in ["rebuilding", "resetting"] {
-            let dir = tempfile::tempdir().unwrap();
-            write_named_marker(
-                dir.path(),
-                MODEL_MARKER_FILE,
-                &format!("{} {state}", CandleModel::BgeSmall.hf_id()),
-            )
-            .unwrap();
-            assert_eq!(
-                recorded_embedding_model(dir.path()).unwrap(),
-                Some(CandleModel::BgeSmall)
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_marker_identity_is_an_error_not_a_default() {
-        let dir = tempfile::tempdir().unwrap();
-        write_named_marker(dir.path(), MODEL_MARKER_FILE, "acme/future-embedder-v9").unwrap();
-        let error = recorded_embedding_model(dir.path()).unwrap_err();
-        assert!(error.to_string().contains("acme/future-embedder-v9"));
-    }
-
-    #[test]
-    fn unmarked_store_resolves_its_model_from_the_vector_width() {
-        for (dimension, model) in [(384, CandleModel::MiniLm), (768, CandleModel::BgeBase)] {
-            let dir = tempfile::tempdir().unwrap();
-            let index = seed_model_vectors(dir.path(), dimension);
-            let vectors = fs::read(index.join("embeddings.bin")).unwrap();
-
-            assert_eq!(recorded_embedding_model(dir.path()).unwrap(), Some(model));
-
-            // A lookup is a read: it records nothing and leaves the vectors alone.
-            assert!(!dir.path().join(MODEL_MARKER_FILE).exists());
-            assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), vectors);
-        }
-        let dir = tempfile::tempdir().unwrap();
-        seed_model_vectors(dir.path(), 100);
-        assert!(recorded_embedding_model(dir.path()).is_err());
-    }
-
-    /// Bytes of the fixed `embeddings.bin` header: magic, version, dimension,
-    /// count, next id and the header CRC.
-    const CACHE_HEADER_LEN: u64 = 24;
-
-    fn cache_file(index: &Path) -> PathBuf {
-        index.join("embeddings.bin")
-    }
-
-    /// The model is read from the header, so a body that fails the data CRC
-    /// does not stop the discovery. The index loader validates the body.
-    #[test]
-    fn unmarked_store_resolves_its_model_from_the_header_when_the_body_is_damaged() {
-        for damage in ["truncated", "corrupt"] {
-            for (dimension, model) in [(384, CandleModel::MiniLm), (768, CandleModel::BgeBase)] {
-                let dir = tempfile::tempdir().unwrap();
-                let index = seed_model_vectors(dir.path(), dimension);
-                let path = cache_file(&index);
-                if damage == "truncated" {
-                    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-                    file.set_len(CACHE_HEADER_LEN + 3).unwrap();
-                } else {
-                    let mut bytes = fs::read(&path).unwrap();
-                    let last = bytes.len() - 1;
-                    bytes[last] ^= 0xFF;
-                    fs::write(&path, bytes).unwrap();
-                }
-                let damaged = fs::read(&path).unwrap();
-
-                assert_eq!(
-                    recorded_embedding_model(dir.path()).unwrap(),
-                    Some(model),
-                    "{damage} body, {dimension}-d"
-                );
-                // A writer open applies the same rule, so it marks the store.
-                assert!(!prepare_loadable(dir.path(), model, false, false).unwrap());
-                assert_eq!(model_marker(dir.path()).trim(), model.hf_id());
-                assert_eq!(
-                    fs::read(&path).unwrap(),
-                    damaged,
-                    "the cache is not touched"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn unmarked_store_with_a_bad_cache_header_is_an_error() {
-        for fault in ["magic", "version", "header crc", "short"] {
-            let dir = tempfile::tempdir().unwrap();
-            let index = seed_model_vectors(dir.path(), 384);
-            let path = cache_file(&index);
-            let mut bytes = fs::read(&path).unwrap();
-            match fault {
-                "magic" => bytes[0] ^= 0xFF,
-                "version" => bytes[4] ^= 0xFF,
-                "header crc" => bytes[8] ^= 0xFF,
-                _ => bytes.truncate(10),
-            }
-            fs::write(&path, bytes).unwrap();
-
-            assert!(
-                recorded_embedding_model(dir.path()).is_err(),
-                "{fault} fault must not resolve a model"
-            );
-            assert!(prepare_loadable(dir.path(), CandleModel::MiniLm, false, false).is_err());
-            assert!(!dir.path().join(MODEL_MARKER_FILE).exists());
-        }
-    }
-
-    #[test]
-    fn explicit_model_that_differs_from_the_marker_fails_and_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = seed_marked_store(dir.path(), CandleModel::MiniLm, 384);
-        let vectors = fs::read(index.join("embeddings.bin")).unwrap();
-        let marker = model_marker(dir.path());
-
-        let error = prepare_model(
-            dir.path(),
-            CandleModel::BgeSmall,
-            false,
-            false,
-            never_loaded,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("all-MiniLM-L6-v2"));
-        assert!(error.to_string().contains("bge-small-en-v1.5"));
-        // A read-only open refuses the switch even with the opt-in.
-        assert!(
-            prepare_model(dir.path(), CandleModel::BgeSmall, true, true, never_loaded).is_err()
-        );
-
-        assert_eq!(model_marker(dir.path()), marker);
-        assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), vectors);
-    }
-
-    #[test]
-    fn switch_loads_the_new_model_before_it_deletes_the_old_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let index = seed_marked_store(dir.path(), CandleModel::MiniLm, 384);
-        let vectors = fs::read(index.join("embeddings.bin")).unwrap();
-        let marker = model_marker(dir.path());
-
-        // The new model's files are missing: the switch stops with a clear
-        // error and the store keeps its model, marker and index.
-        let error = prepare_model(dir.path(), CandleModel::BgeSmall, false, true, || {
-            Err(MemdError::EmbeddingError("no network".to_string()))
-        })
-        .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("no network"), "{message}");
-        assert!(message.contains("bge-small-en-v1.5"), "{message}");
-        assert_eq!(model_marker(dir.path()), marker);
-        assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), vectors);
-        assert_eq!(
-            recorded_embedding_model(dir.path()).unwrap(),
-            Some(CandleModel::MiniLm)
-        );
-
-        // The files load: the switch deletes the old index and starts the rebuild.
-        let loaded = std::cell::Cell::new(false);
-        let rebuild = prepare_model(dir.path(), CandleModel::BgeSmall, false, true, || {
-            assert!(
-                index.exists(),
-                "the old index must still exist at load time"
-            );
-            loaded.set(true);
-            Ok(())
-        })
-        .unwrap();
-        assert!(rebuild);
-        assert!(loaded.get());
-        assert!(!index.exists());
-        assert!(model_marker(dir.path()).contains("bge-small-en-v1.5 rebuilding"));
-    }
-
-    #[test]
-    fn after_a_switch_a_flagless_open_resolves_the_new_model() {
-        let dir = tempfile::tempdir().unwrap();
-        seed_marked_store(dir.path(), CandleModel::MiniLm, 384);
-        assert!(prepare_model(dir.path(), CandleModel::BgeSmall, false, true, || Ok(())).unwrap());
-        // Mid-rebuild a restart continues with the new model, no opt-in.
-        let resolved = recorded_embedding_model(dir.path()).unwrap().unwrap();
-        assert_eq!(resolved, CandleModel::BgeSmall);
-        assert!(prepare_model(dir.path(), resolved, false, false, never_loaded).unwrap());
-
-        let rebuilt = seed_model_vectors(dir.path(), 384);
-        mark_model_current(dir.path(), CandleModel::BgeSmall).unwrap();
-        let resolved = recorded_embedding_model(dir.path()).unwrap().unwrap();
-        assert_eq!(resolved, CandleModel::BgeSmall);
-        assert!(!prepare_model(dir.path(), resolved, false, false, never_loaded).unwrap());
-        assert!(rebuilt.join("embeddings.bin").exists());
-        assert_eq!(
-            model_marker(dir.path()).trim(),
-            CandleModel::BgeSmall.hf_id()
-        );
-    }
-
-    #[test]
-    fn resuming_an_interrupted_reset_loads_the_model_before_deleting_more() {
-        let dir = tempfile::tempdir().unwrap();
-        let old = seed_model_vectors(dir.path(), 384);
-        write_named_marker(
-            dir.path(),
-            MODEL_MARKER_FILE,
-            &format!("{} resetting", CandleModel::BgeSmall.hf_id()),
-        )
-        .unwrap();
-        let outcome = prepare_model(dir.path(), CandleModel::BgeSmall, false, false, || {
-            Err(MemdError::EmbeddingError("no network".to_string()))
-        });
-        assert!(outcome.is_err());
-        assert!(old.exists());
     }
 
     fn seed_dense_index(data_dir: &Path, tenant: &str) -> PathBuf {
@@ -718,50 +357,339 @@ mod tests {
             .to_string()
     }
 
-    #[test]
-    fn fresh_store_is_marked_current_without_a_rebuild() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(!prepare(tmp.path()).unwrap());
-        assert_eq!(marker(tmp.path()), EMBEDDING_REVISION.to_string());
-        assert!(!prepare(tmp.path()).unwrap());
+    fn model_marker(data_dir: &Path) -> String {
+        fs::read_to_string(data_dir.join(MODEL_MARKER_FILE)).unwrap()
+    }
+
+    fn never_loaded() -> Result<()> {
+        panic!("the model must not load on this path")
     }
 
     #[test]
-    fn unmarked_store_with_vectors_is_discarded_and_rebuilt() {
-        let tmp = tempfile::tempdir().unwrap();
-        let index = seed_dense_index(tmp.path(), "tenant_a");
+    fn revision_marker_lifecycle_fresh_unmarked_old_and_resume() {
+        let rev = EMBEDDING_REVISION;
 
-        assert!(prepare(tmp.path()).unwrap());
+        // 1. Fresh store marks current without triggering rebuild.
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(!prepare(fresh.path()).unwrap());
+        assert_eq!(marker(fresh.path()), rev.to_string());
+        assert!(!prepare(fresh.path()).unwrap());
+
+        // 2. mark_rebuilding transitions current/unmarked, is idempotent, and leaves older rev alone.
+        let dir = tempfile::tempdir().unwrap();
+        mark_rebuilding(dir.path()).unwrap();
+        assert_eq!(marker(dir.path()), format!("{rev} rebuilding"));
+        mark_rebuilding(dir.path()).unwrap();
+        assert_eq!(marker(dir.path()), format!("{rev} rebuilding"));
+        assert!(prepare(dir.path()).unwrap());
+        mark_current(dir.path()).unwrap();
+        mark_rebuilding(dir.path()).unwrap();
+        assert_eq!(marker(dir.path()), format!("{rev} rebuilding"));
+        write_marker(dir.path(), "0").unwrap();
+        mark_rebuilding(dir.path()).unwrap();
+        assert_eq!(marker(dir.path()), "0");
+
+        // 3. Unmarked store with vectors discards old index, enters rebuilding, and resumes keeping progress.
+        let unmarked = tempfile::tempdir().unwrap();
+        let old_index = seed_dense_index(unmarked.path(), "tenant_a");
+        assert!(prepare(unmarked.path()).unwrap());
+        assert!(!old_index.exists());
+        assert!(marker(unmarked.path()).ends_with("rebuilding"));
+
+        let rebuilt = seed_dense_index(unmarked.path(), "tenant_a");
+        assert!(prepare(unmarked.path()).unwrap());
+        assert!(rebuilt.join("embeddings.bin").exists());
+        mark_current(unmarked.path()).unwrap();
+        assert!(!prepare(unmarked.path()).unwrap());
+        assert!(rebuilt.join("embeddings.bin").exists());
+
+        // 4. Older revision marker triggers discard and rebuild.
+        let older = tempfile::tempdir().unwrap();
+        let older_idx = seed_dense_index(older.path(), "tenant_a");
+        write_marker(older.path(), "1").unwrap();
+        assert!(prepare(older.path()).unwrap());
+        assert!(!older_idx.exists());
+    }
+
+    #[test]
+    fn recorded_model_resolution_new_marked_suffixes_and_unknown() {
+        // 1. New store (even with segments dir) has no model and writes nothing.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(recorded_embedding_model(empty.path()).unwrap(), None);
+        fs::create_dir_all(empty.path().join("tenants/test/segments")).unwrap();
+        assert_eq!(recorded_embedding_model(empty.path()).unwrap(), None);
+        assert!(!empty.path().join(MODEL_MARKER_FILE).exists());
+
+        // 2. Marked stores resolve their model and open cleanly without loading or modifying cache.
+        for model in [CandleModel::MiniLm, CandleModel::BgeSmall] {
+            let dir = tempfile::tempdir().unwrap();
+            let index = seed_marked_store(dir.path(), model, 384);
+            let vectors = fs::read(index.join("embeddings.bin")).unwrap();
+            let mk = model_marker(dir.path());
+            let resolved = recorded_embedding_model(dir.path()).unwrap().unwrap();
+            assert_eq!(resolved, model);
+            assert!(!prepare_model(dir.path(), resolved, false, false, never_loaded).unwrap());
+            assert_eq!(model_marker(dir.path()), mk);
+            assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), vectors);
+        }
+
+        // 3. Rebuilding / resetting suffixes preserve resolved model identity.
+        for state in ["rebuilding", "resetting"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_named_marker(
+                dir.path(),
+                MODEL_MARKER_FILE,
+                &format!("{} {state}", CandleModel::BgeSmall.hf_id()),
+            )
+            .unwrap();
+            assert_eq!(
+                recorded_embedding_model(dir.path()).unwrap(),
+                Some(CandleModel::BgeSmall)
+            );
+        }
+
+        // 4. Unknown marker identity errors instead of defaulting.
+        let unknown = tempfile::tempdir().unwrap();
+        write_named_marker(unknown.path(), MODEL_MARKER_FILE, "acme/future-embedder-v9").unwrap();
+        let err = recorded_embedding_model(unknown.path()).unwrap_err();
+        assert!(err.to_string().contains("acme/future-embedder-v9"));
+    }
+
+    #[test]
+    fn unmarked_model_inference_width_writer_marking_and_header_validation() {
+        // 1. Infers MiniLM (384) / BgeBase (768) without writing on read-only, writes marker on writer open.
+        for (dimension, model) in [(384, CandleModel::MiniLm), (768, CandleModel::BgeBase)] {
+            let dir = tempfile::tempdir().unwrap();
+            let index = seed_model_vectors(dir.path(), dimension);
+            let vectors = fs::read(index.join("embeddings.bin")).unwrap();
+
+            assert_eq!(recorded_embedding_model(dir.path()).unwrap(), Some(model));
+            assert!(!dir.path().join(MODEL_MARKER_FILE).exists());
+            assert!(!prepare_loadable(dir.path(), model, true, false).unwrap());
+            assert!(!dir.path().join(MODEL_MARKER_FILE).exists());
+
+            assert!(!prepare_loadable(dir.path(), model, false, false).unwrap());
+            assert_eq!(model_marker(dir.path()).trim(), model.hf_id());
+            assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), vectors);
+        }
+
+        // Unsupported dimension errors.
+        let weird = tempfile::tempdir().unwrap();
+        seed_model_vectors(weird.path(), 100);
+        assert!(recorded_embedding_model(weird.path()).is_err());
+
+        // 2. Damaged/truncated body still resolves from valid header and marks on writer open.
+        for damage in ["truncated", "corrupt"] {
+            for (dimension, model) in [(384, CandleModel::MiniLm), (768, CandleModel::BgeBase)] {
+                let dir = tempfile::tempdir().unwrap();
+                let index = seed_model_vectors(dir.path(), dimension);
+                let path = index.join("embeddings.bin");
+                if damage == "truncated" {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_len(CACHE_HEADER_LEN + 3)
+                        .unwrap();
+                } else {
+                    let mut bytes = fs::read(&path).unwrap();
+                    let last = bytes.len() - 1;
+                    bytes[last] ^= 0xFF;
+                    fs::write(&path, bytes).unwrap();
+                }
+                let damaged = fs::read(&path).unwrap();
+                assert_eq!(recorded_embedding_model(dir.path()).unwrap(), Some(model));
+                assert!(!prepare_loadable(dir.path(), model, false, false).unwrap());
+                assert_eq!(model_marker(dir.path()).trim(), model.hf_id());
+                assert_eq!(fs::read(&path).unwrap(), damaged);
+            }
+        }
+
+        // 3. Corrupted cache header (magic, version, crc, short) fails closed without marking.
+        for fault in ["magic", "version", "header crc", "short"] {
+            let dir = tempfile::tempdir().unwrap();
+            let index = seed_model_vectors(dir.path(), 384);
+            let path = index.join("embeddings.bin");
+            let mut bytes = fs::read(&path).unwrap();
+            match fault {
+                "magic" => bytes[0] ^= 0xFF,
+                "version" => bytes[4] ^= 0xFF,
+                "header crc" => bytes[8] ^= 0xFF,
+                _ => bytes.truncate(10),
+            }
+            fs::write(&path, bytes).unwrap();
+            assert!(recorded_embedding_model(dir.path()).is_err(), "{fault}");
+            assert!(prepare_loadable(dir.path(), CandleModel::MiniLm, false, false).is_err());
+            assert!(!dir.path().join(MODEL_MARKER_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn model_mismatch_rejection_unmarked_marked_and_read_only() {
+        // 1. Unmarked 384-d MiniLM store refuses BgeSmall without opt-in and always on read-only.
+        let unmarked = tempfile::tempdir().unwrap();
+        let u_idx = seed_model_vectors(unmarked.path(), 384);
+        let u_before = fs::read(u_idx.join("embeddings.bin")).unwrap();
+        let err = prepare_loadable(unmarked.path(), CandleModel::BgeSmall, false, false)
+            .unwrap_err()
+            .to_string();
         assert!(
-            !index.exists(),
-            "vectors of the old revision must be removed"
+            err.contains("all-MiniLM-L6-v2")
+                && err.contains("bge-small-en-v1.5")
+                && err.contains("MEMD_BACKFILL_HNSW_ON_STARTUP=1"),
+            "{err}"
         );
-        assert!(marker(tmp.path()).ends_with("rebuilding"));
+        assert_eq!(fs::read(u_idx.join("embeddings.bin")).unwrap(), u_before);
+        assert!(!unmarked.path().join(MODEL_MARKER_FILE).exists());
+        assert!(prepare_loadable(unmarked.path(), CandleModel::BgeSmall, true, true).is_err());
+        assert_eq!(fs::read(u_idx.join("embeddings.bin")).unwrap(), u_before);
+
+        // 2. Explicitly marked store refuses differing model without loading or touching cache.
+        let marked = tempfile::tempdir().unwrap();
+        let m_idx = seed_marked_store(marked.path(), CandleModel::MiniLm, 384);
+        let m_vectors = fs::read(m_idx.join("embeddings.bin")).unwrap();
+        let m_marker = model_marker(marked.path());
+        let merr = prepare_model(
+            marked.path(),
+            CandleModel::BgeSmall,
+            false,
+            false,
+            never_loaded,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(merr.contains("all-MiniLM-L6-v2") && merr.contains("bge-small-en-v1.5"));
+        assert!(prepare_model(
+            marked.path(),
+            CandleModel::BgeSmall,
+            true,
+            true,
+            never_loaded
+        )
+        .is_err());
+        assert_eq!(model_marker(marked.path()), m_marker);
+        assert_eq!(fs::read(m_idx.join("embeddings.bin")).unwrap(), m_vectors);
     }
 
     #[test]
-    fn interrupted_rebuild_resumes_without_discarding_progress() {
-        let tmp = tempfile::tempdir().unwrap();
-        seed_dense_index(tmp.path(), "tenant_a");
-        assert!(prepare(tmp.path()).unwrap());
+    fn model_switch_clears_all_tenants_and_resumes_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = seed_model_vectors(dir.path(), 384);
+        let second = dir.path().join("tenants/second/warm_index");
+        fs::create_dir_all(&second).unwrap();
+        fs::copy(first.join("embeddings.bin"), second.join("embeddings.bin")).unwrap();
 
-        // Vectors written by the resumed rebuild must survive the next open.
-        let rebuilt = seed_dense_index(tmp.path(), "tenant_a");
-        assert!(prepare(tmp.path()).unwrap());
+        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, false, true).unwrap());
+        assert!(!first.exists());
+        assert!(!second.exists());
+        assert!(model_marker(dir.path()).contains("bge-small-en-v1.5 rebuilding"));
+
+        // Flagless open mid-rebuild resolves BgeSmall and continues without opt-in or re-deleting progress.
+        let rebuilt = seed_model_vectors(dir.path(), 384);
+        assert_eq!(
+            recorded_embedding_model(dir.path()).unwrap(),
+            Some(CandleModel::BgeSmall)
+        );
+        assert!(prepare_model(
+            dir.path(),
+            CandleModel::BgeSmall,
+            false,
+            false,
+            never_loaded
+        )
+        .unwrap());
         assert!(rebuilt.join("embeddings.bin").exists());
 
-        mark_current(tmp.path()).unwrap();
-        assert!(!prepare(tmp.path()).unwrap());
-        assert!(rebuilt.join("embeddings.bin").exists());
+        mark_model_current(dir.path(), CandleModel::BgeSmall).unwrap();
+        assert_eq!(
+            recorded_embedding_model(dir.path()).unwrap(),
+            Some(CandleModel::BgeSmall)
+        );
+        assert!(!prepare_model(
+            dir.path(),
+            CandleModel::BgeSmall,
+            false,
+            false,
+            never_loaded
+        )
+        .unwrap());
+        assert_eq!(
+            model_marker(dir.path()).trim(),
+            CandleModel::BgeSmall.hf_id()
+        );
+        // Reverse direction is also refused without opt-in.
+        assert!(prepare_loadable(dir.path(), CandleModel::MiniLm, false, false).is_err());
     }
 
     #[test]
-    fn older_revision_marker_triggers_a_rebuild() {
-        let tmp = tempfile::tempdir().unwrap();
-        let index = seed_dense_index(tmp.path(), "tenant_a");
-        write_marker(tmp.path(), "1").unwrap();
+    fn switch_loads_new_model_before_deleting_old_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = seed_marked_store(dir.path(), CandleModel::MiniLm, 384);
+        let vectors = fs::read(index.join("embeddings.bin")).unwrap();
+        let mk = model_marker(dir.path());
 
-        assert!(prepare(tmp.path()).unwrap());
+        let err = prepare_model(dir.path(), CandleModel::BgeSmall, false, true, || {
+            Err(MemdError::EmbeddingError("no network".to_string()))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("no network") && err.contains("bge-small-en-v1.5"),
+            "{err}"
+        );
+        assert_eq!(model_marker(dir.path()), mk);
+        assert_eq!(fs::read(index.join("embeddings.bin")).unwrap(), vectors);
+        assert_eq!(
+            recorded_embedding_model(dir.path()).unwrap(),
+            Some(CandleModel::MiniLm)
+        );
+
+        let loaded = std::cell::Cell::new(false);
+        let rebuild = prepare_model(dir.path(), CandleModel::BgeSmall, false, true, || {
+            assert!(index.exists(), "old index must still exist at load time");
+            loaded.set(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(rebuild && loaded.get());
         assert!(!index.exists());
+        assert!(model_marker(dir.path()).contains("bge-small-en-v1.5 rebuilding"));
+    }
+
+    #[test]
+    fn interrupted_reset_refuses_read_only_loads_before_deleting_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = seed_model_vectors(dir.path(), 384);
+        write_named_marker(
+            dir.path(),
+            MODEL_MARKER_FILE,
+            &format!("{} resetting", CandleModel::BgeSmall.hf_id()),
+        )
+        .unwrap();
+
+        // Read-only refuses an incomplete reset without touching old cache.
+        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, true, false).is_err());
+        assert!(old.exists());
+
+        // Failing model load preserves surviving old cache before deleting more.
+        assert!(
+            prepare_model(dir.path(), CandleModel::BgeSmall, false, false, || {
+                Err(MemdError::EmbeddingError("no network".to_string()))
+            })
+            .is_err()
+        );
+        assert!(old.exists());
+
+        // Succeeding model load finishes removing old cache and marks rebuild.
+        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, false, false).unwrap());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn tenant_scan_failure_leaves_store_unmarked() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("tenants"), b"not a tenant directory").unwrap();
+        assert!(prepare_loadable(dir.path(), CandleModel::BgeSmall, false, true).is_err());
+        assert!(!dir.path().join(MODEL_MARKER_FILE).exists());
     }
 }

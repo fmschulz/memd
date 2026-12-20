@@ -256,81 +256,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_camel_case_splitting() {
+    fn splits_identifiers_acronyms_and_normalizes_prose() {
         let tokenizer = CodeTokenizer::new();
+        let cases: &[(&str, &[&str])] = &[
+            ("getUserById", &["get", "user", "by", "id"]),
+            ("parseUserInput", &["pars", "user", "input"]),
+            ("get_user_by_id", &["get", "user", "by", "id"]),
+            ("parse_user_input", &["pars", "user", "input"]),
+            ("HTTPResponse", &["http", "respons"]),
+            ("parseJSONData", &["pars", "json", "data"]),
+            ("getAPIKey", &["get", "api", "key"]),
+            ("XMLHttpRequest", &["xml", "http", "request"]),
+            ("parseJob_2807", &["pars", "job", "2807"]),
+            ("Float32Array", &["float32", "array"]),
+            ("running quickly", &["run", "quick"]),
+            (
+                "the users are connecting",
+                &["the", "user", "are", "connect"],
+            ),
+            ("x && y", &["x", "y"]),
+        ];
 
-        // Basic camelCase
-        let tokens = tokenizer.tokenize("getUserById");
-        assert_eq!(tokens, vec!["get", "user", "by", "id"]);
-
-        // Multiple words
-        let tokens = tokenizer.tokenize("parseUserInput");
-        assert_eq!(tokens, vec!["pars", "user", "input"]); // "parse" stems to "pars"
+        for &(input, want) in cases {
+            assert_eq!(tokenizer.tokenize(input), want, "{input:?}");
+        }
     }
 
     #[test]
-    fn test_snake_case_splitting() {
+    fn strips_punctuation_and_handles_unicode_whitespace() {
         let tokenizer = CodeTokenizer::new();
+        let cases: &[(&str, &[&str])] = &[
+            ("`job_2807`", &["job", "2807"]),
+            ("Fixed #873", &["fix", "873"]),
+            ("ping @name now", &["ping", "name", "now"]),
+            ("echo $VAR_1", &["echo", "var", "1"]),
+            ("\u{201c}job_2807\u{201d}", &["job", "2807"]),
+            ("\u{2018}job_2807\u{2019}", &["job", "2807"]),
+            (
+                "ai\u{2014}local ai\u{2013}local",
+                &["ai", "local", "ai", "local"],
+            ),
+            ("~/dir\\file^2", &["dir", "file", "2"]),
+            ("a\u{00a0}b", &["a", "b"]),
+        ];
 
-        let tokens = tokenizer.tokenize("get_user_by_id");
-        assert_eq!(tokens, vec!["get", "user", "by", "id"]);
+        for &(text, want) in cases {
+            assert_eq!(tokenizer.tokenize(text), want, "{text:?}");
+        }
 
-        let tokens = tokenizer.tokenize("parse_user_input");
-        assert_eq!(tokens, vec!["pars", "user", "input"]);
+        let tokens = tokenizer.tokenize("result\u{200a}value with\u{2003}unicode separators");
+        assert!(tokens.contains(&"result".to_string()));
+        assert!(tokens.contains(&"valu".to_string()));
     }
 
     #[test]
-    fn test_acronym_boundaries_and_normalization() {
+    fn tokenize_typed_classifies_code_tokens() {
         let tokenizer = CodeTokenizer::new();
-
-        // Acronyms remain whole tokens and use the same normalization as prose.
-        let tokens = tokenizer.tokenize("HTTPResponse");
-        assert_eq!(tokens, vec!["http", "respons"]);
-
-        let tokens = tokenizer.tokenize("parseJSONData");
-        assert_eq!(tokens, vec!["pars", "json", "data"]);
-
-        // Identifier components are normalized too.
-        let tokens = tokenizer.tokenize("getAPIKey");
-        assert_eq!(tokens, vec!["get", "api", "key"]);
-    }
-
-    #[test]
-    fn test_prose_normalization() {
-        let tokenizer = CodeTokenizer::new();
-
-        // Stemming should apply
-        let tokens = tokenizer.tokenize("running quickly");
-        assert_eq!(tokens, vec!["run", "quick"]);
-
-        let tokens = tokenizer.tokenize("the users are connecting");
-        assert_eq!(tokens, vec!["the", "user", "are", "connect"]);
-    }
-
-    #[test]
-    fn test_operator_preservation() {
-        let tokenizer = CodeTokenizer::new();
-
-        // Operators should be split out (as separators)
-        let tokens = tokenizer.tokenize("x && y");
-        assert_eq!(tokens, vec!["x", "y"]); // && is filtered as separator
-    }
-
-    #[test]
-    fn test_mixed_identifiers() {
-        let tokenizer = CodeTokenizer::new();
-
-        let tokens = tokenizer.tokenize("parseJSONData");
-        assert_eq!(tokens, vec!["pars", "json", "data"]);
-
-        let tokens = tokenizer.tokenize("XMLHttpRequest");
-        assert_eq!(tokens, vec!["xml", "http", "request"]);
-    }
-
-    #[test]
-    fn test_typed_tokens() {
-        let tokenizer = CodeTokenizer::new();
-
         let typed = tokenizer.tokenize_typed("HTTPResponse");
         assert_eq!(typed.len(), 2);
         assert_eq!(typed[0].text, "http");
@@ -340,58 +321,15 @@ mod tests {
     }
 
     #[test]
-    fn test_tantivy_tokenizer_trait() {
+    fn tantivy_tokenizer_trait_emits_split_tokens() {
         use tantivy::tokenizer::Tokenizer;
 
         let mut tokenizer = CodeTokenizer::new();
         let mut stream = tokenizer.token_stream("getUserById");
-
         let mut tokens = Vec::new();
         while stream.advance() {
             tokens.push(stream.token().text.clone());
         }
-
-        assert_eq!(tokens, vec!["get", "user", "by", "id"]);
-    }
-
-    #[test]
-    fn punctuation_around_identifiers_does_not_stay_in_tokens() {
-        let tokenizer = CodeTokenizer::new();
-        for (text, want) in [
-            ("`job_2807`", vec!["job", "2807"]),
-            ("Fixed #873", vec!["fix", "873"]),
-            ("ping @name now", vec!["ping", "name", "now"]),
-            ("echo $VAR_1", vec!["echo", "var", "1"]),
-            ("\u{201c}job_2807\u{201d}", vec!["job", "2807"]),
-            ("\u{2018}job_2807\u{2019}", vec!["job", "2807"]),
-            (
-                "ai\u{2014}local ai\u{2013}local",
-                vec!["ai", "local", "ai", "local"],
-            ),
-            ("~/dir\\file^2", vec!["dir", "file", "2"]),
-            ("a\u{00a0}b", vec!["a", "b"]),
-        ] {
-            assert_eq!(tokenizer.tokenize(text), want, "{text:?}");
-        }
-    }
-
-    #[test]
-    fn case_boundaries_still_split_identifiers() {
-        let tokenizer = CodeTokenizer::new();
-        assert_eq!(
-            tokenizer.tokenize("parseJob_2807"),
-            vec!["pars", "job", "2807"]
-        );
-        assert_eq!(tokenizer.tokenize("Float32Array"), vec!["float32", "array"]);
-    }
-
-    #[test]
-    fn test_unicode_whitespace_does_not_panic() {
-        let tokenizer = CodeTokenizer::new();
-        let text = "result\u{200a}value with\u{2003}unicode separators";
-        let tokens = tokenizer.tokenize(text);
-        assert!(!tokens.is_empty());
-        assert!(tokens.contains(&"result".to_string()));
-        assert!(tokens.contains(&"valu".to_string()));
+        assert_eq!(tokens, ["get", "user", "by", "id"]);
     }
 }

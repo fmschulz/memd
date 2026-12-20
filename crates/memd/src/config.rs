@@ -199,104 +199,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_is_valid() {
-        let config = Config::default();
-        assert!(config.validate().is_ok());
-    }
+    fn defaults_and_toml_loading() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.validate().is_ok());
 
-    #[test]
-    fn load_from_toml_string() {
-        let toml = r#"
-            data_dir = "/custom/path"
-
-            [server]
-            allow_cross_tenant_project_fallback = true
-        "#;
-
-        let config = load_from_str(toml).unwrap();
-        assert_eq!(config.data_dir, PathBuf::from("/custom/path"));
-        assert!(config.server.allow_cross_tenant_project_fallback);
-    }
-
-    #[test]
-    fn partial_toml_uses_defaults() {
-        let toml = r#"
-            data_dir = "/custom/path"
-        "#;
-
-        let config = load_from_str(toml).unwrap();
-        assert_eq!(config.data_dir, PathBuf::from("/custom/path"));
-        // Other fields should use defaults
-        assert_eq!(config.consolidation_model, default_consolidation_model());
-        assert!(!config.server.allow_cross_tenant_project_fallback);
-    }
-
-    #[test]
-    fn empty_toml_uses_all_defaults() {
-        let config = load_from_str("").unwrap();
-        assert_eq!(config.consolidation_model, default_consolidation_model());
-        assert_eq!(config.data_dir, PathBuf::from("~/.memd/data"));
-    }
-
-    #[test]
-    fn expand_tilde_works() {
-        std::env::set_var("HOME", "/home/testuser");
-        let path = PathBuf::from("~/.memd/data");
-        let expanded = expand_tilde(&path).unwrap();
-        assert_eq!(expanded, PathBuf::from("/home/testuser/.memd/data"));
-    }
-
-    #[test]
-    fn expand_tilde_absolute_path_unchanged() {
-        let path = PathBuf::from("/absolute/path");
-        let expanded = expand_tilde(&path).unwrap();
-        assert_eq!(expanded, PathBuf::from("/absolute/path"));
-    }
-
-    #[test]
-    fn removed_log_keys_are_ignored() {
-        let toml = r#"
-            log_level = "invalid"
-            log_format = "xml"
-        "#;
-
-        let config = load_from_str(toml).unwrap();
-        assert_eq!(config.data_dir, PathBuf::from("~/.memd/data"));
-    }
-
-    #[test]
-    fn config_serializes_to_toml() {
-        let config = Config::default();
-        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let toml_str = toml::to_string_pretty(&default_cfg).unwrap();
         assert!(toml_str.contains("data_dir"));
         assert!(!toml_str.contains("log_level"));
+
+        let empty = load_from_str("").unwrap();
+        assert_eq!(empty.consolidation_model, default_consolidation_model());
+        assert_eq!(empty.data_dir, PathBuf::from("~/.memd/data"));
+
+        let partial = load_from_str(r#"data_dir = "/custom/path""#).unwrap();
+        assert_eq!(partial.data_dir, PathBuf::from("/custom/path"));
+        assert_eq!(partial.consolidation_model, default_consolidation_model());
+        assert!(!partial.server.allow_cross_tenant_project_fallback);
+
+        let full = load_from_str(
+            r#"
+            data_dir = "/custom/path"
+            [server]
+            allow_cross_tenant_project_fallback = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(full.data_dir, PathBuf::from("/custom/path"));
+        assert!(full.server.allow_cross_tenant_project_fallback);
+
+        let fallback = load_config(None).unwrap();
+        assert_eq!(fallback.consolidation_model, default_consolidation_model());
     }
 
     #[test]
-    fn load_config_returns_default_when_no_file() {
-        // When no path provided and no XDG config exists, should return defaults
-        let config = load_config(None).unwrap();
-        assert_eq!(config.consolidation_model, default_consolidation_model());
-    }
-
-    #[test]
-    fn legacy_transport_keys_are_ignored() {
-        let toml = r#"
+    fn removed_and_legacy_keys_are_ignored() {
+        let cfg = load_from_str(
+            r#"
+            log_level = "invalid"
+            log_format = "xml"
             [server]
             transport = "http"
             bind = "127.0.0.1:8787"
             path = "/legacy"
-        "#;
-
-        let config = load_from_str(toml).unwrap();
-        assert!(!config.server.allow_cross_tenant_project_fallback);
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.data_dir, PathBuf::from("~/.memd/data"));
+        assert!(!cfg.server.allow_cross_tenant_project_fallback);
+        assert!(cfg.server.project_aliases.is_empty());
     }
 
     #[test]
-    fn project_aliases_load_from_toml() {
-        let toml = r#"
+    fn project_aliases_load_reason_and_project_rename() {
+        let cfg = load_from_str(
+            r#"
             [server]
-
             [[server.project_aliases]]
             tenant_id = "memd"
             project_id = "memd"
@@ -304,50 +261,36 @@ mod tests {
             [[server.project_aliases.aliases]]
             tenant_id = "default"
             reason = "historical writes"
-        "#;
-
-        let config = load_from_str(toml).unwrap();
-        assert_eq!(config.server.project_aliases.len(), 1);
-        assert_eq!(config.server.project_aliases[0].aliases.len(), 1);
-        assert_eq!(
-            config.server.project_aliases[0].aliases[0]
-                .reason
-                .as_deref(),
-            Some("historical writes")
-        );
-    }
-
-    #[test]
-    fn project_aliases_allow_project_renames() {
-        let toml = r#"
-            [server]
-
-            [[server.project_aliases]]
-            tenant_id = "memd"
-            project_id = "memd"
 
             [[server.project_aliases.aliases]]
             tenant_id = "default"
             project_id = "old_memd"
-        "#;
-
-        let config = load_from_str(toml).unwrap();
-        assert_eq!(
-            config.server.project_aliases[0].aliases[0]
-                .project_id
-                .as_deref(),
-            Some("old_memd")
-        );
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.server.project_aliases.len(), 1);
+        let aliases = &cfg.server.project_aliases[0].aliases;
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(aliases[0].reason.as_deref(), Some("historical writes"));
+        assert_eq!(aliases[1].project_id.as_deref(), Some("old_memd"));
     }
 
     #[test]
-    fn legacy_server_path_is_ignored() {
-        let toml = r#"
-            [server]
-            path = "legacy"
-        "#;
-
-        let config = load_from_str(toml).unwrap();
-        assert!(config.server.project_aliases.is_empty());
+    fn expand_tilde_expands_home_and_leaves_absolute_unchanged() {
+        let home = match std::env::var("HOME") {
+            Ok(h) if !h.is_empty() => h,
+            _ => {
+                std::env::set_var("HOME", "/home/testuser");
+                "/home/testuser".to_string()
+            }
+        };
+        assert_eq!(
+            expand_tilde(Path::new("~/.memd/data")).unwrap(),
+            PathBuf::from(home).join(".memd/data")
+        );
+        assert_eq!(
+            expand_tilde(Path::new("/absolute/path")).unwrap(),
+            PathBuf::from("/absolute/path")
+        );
     }
 }

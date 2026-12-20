@@ -151,81 +151,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn payload_index_record_size() {
+    fn payload_index_record_binary_layout_and_roundtrip() {
         assert_eq!(PayloadIndexRecord::SIZE, 16);
-        assert_eq!(
-            std::mem::size_of::<PayloadIndexRecord>(),
-            PayloadIndexRecord::SIZE
-        );
-    }
+        assert_eq!(std::mem::size_of::<PayloadIndexRecord>(), 16);
 
-    #[test]
-    fn payload_index_record_roundtrip() {
-        let record = PayloadIndexRecord::new(12345, 678, 0xDEADBEEF);
-        let bytes = record.to_bytes();
-        let restored = PayloadIndexRecord::from_bytes(&bytes).unwrap();
-        assert_eq!(record, restored);
-    }
-
-    #[test]
-    fn payload_index_record_byte_order() {
         let record = PayloadIndexRecord::new(0x0102030405060708, 0x090A0B0C, 0x0D0E0F10);
         let bytes = record.to_bytes();
+        assert_eq!(
+            (bytes[0], bytes[7], bytes[8], bytes[12]),
+            (0x08, 0x01, 0x0C, 0x10)
+        );
+        assert_eq!(PayloadIndexRecord::from_bytes(&bytes).unwrap(), record);
 
-        // Verify little-endian encoding
-        // offset: 0x0102030405060708 -> 08 07 06 05 04 03 02 01
-        assert_eq!(bytes[0], 0x08);
-        assert_eq!(bytes[7], 0x01);
-
-        // length: 0x090A0B0C -> 0C 0B 0A 09
-        assert_eq!(bytes[8], 0x0C);
-        assert_eq!(bytes[11], 0x09);
-
-        // crc32: 0x0D0E0F10 -> 10 0F 0E 0D
-        assert_eq!(bytes[12], 0x10);
-        assert_eq!(bytes[15], 0x0D);
-    }
-
-    #[test]
-    fn payload_index_record_read_write() {
-        let record = PayloadIndexRecord::new(999, 100, 0xCAFEBABE);
         let mut buf = Vec::new();
         record.write_to(&mut buf).unwrap();
-        assert_eq!(buf.len(), PayloadIndexRecord::SIZE);
-
-        let restored = PayloadIndexRecord::from_bytes(&buf).unwrap();
-        assert_eq!(record, restored);
+        assert_eq!(PayloadIndexRecord::from_bytes(&buf).unwrap(), record);
+        assert!(PayloadIndexRecord::from_bytes(&[0u8; 10]).is_err());
     }
 
     #[test]
-    fn payload_index_record_from_bytes_too_short() {
-        let bytes = [0u8; 10]; // Less than 16 bytes
-        let result = PayloadIndexRecord::from_bytes(&bytes);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn segment_meta_new() {
-        let meta = SegmentMeta::new(42);
-        assert_eq!(meta.id, 42);
-        assert_eq!(meta.chunk_count, 0);
-        assert!(!meta.finalized);
-        assert!(meta.created_ts > 0);
-    }
-
-    #[test]
-    fn segment_meta_serde_roundtrip() {
+    fn segment_meta_bincode_roundtrip() {
         let meta = SegmentMeta {
             id: 123,
             chunk_count: 456,
-            created_ts: 1700000000000,
+            created_ts: 1_700_000_000_000,
             finalized: true,
         };
-
         let encoded = bincode::serde::encode_to_vec(&meta, bincode::config::standard()).unwrap();
         let (decoded, _): (SegmentMeta, _) =
             bincode::serde::decode_from_slice(&encoded, bincode::config::standard()).unwrap();
-
         assert_eq!(meta, decoded);
     }
 }

@@ -250,109 +250,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_basic_sentence_splitting() {
+    fn splits_prose_empty_single_word_and_abbreviations() {
         let splitter = SentenceSplitter::new();
 
-        let text = "First sentence. Second sentence.";
-        let sentences = splitter.split(text);
+        assert!(splitter.split("").is_empty());
 
-        assert_eq!(sentences.len(), 2);
-        assert_eq!(sentences[0].text, "First sentence.");
-        assert_eq!(sentences[1].text, "Second sentence.");
-        assert!(!sentences[0].is_code);
-        assert!(!sentences[1].is_code);
+        let single = splitter.split("Hello");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].text, "Hello");
+
+        let prose = splitter.split("First sentence. Second sentence.");
+        assert_eq!(prose.len(), 2);
+        assert_eq!(prose[0].text, "First sentence.");
+        assert_eq!(prose[1].text, "Second sentence.");
+        assert!(!prose[0].is_code && !prose[1].is_code);
+
+        assert!(!splitter
+            .split("Dr. Smith went to the store. He bought milk.")
+            .is_empty());
     }
 
     #[test]
-    fn test_code_block_detection() {
+    fn detects_code_blocks_and_mixed_content() {
         let splitter = SentenceSplitter::new();
 
-        let text = "fn main() {\n    println!(\"Hello\");\n}";
-        let sentences = splitter.split(text);
+        let block = splitter.split("fn main() {\n    println!(\"Hello\");\n}");
+        assert_eq!(block.len(), 1);
+        assert!(block[0].is_code);
+        assert!(block[0].text.contains("fn main()"));
 
-        assert_eq!(sentences.len(), 1);
-        assert!(sentences[0].is_code);
-        assert!(sentences[0].text.contains("fn main()"));
-    }
-
-    #[test]
-    fn test_mixed_content() {
-        let splitter = SentenceSplitter::new();
-
-        let text = "This is a description.\nfn example() {\n    let x = 1;\n}\nAnother sentence.";
-        let sentences = splitter.split(text);
-
-        assert_eq!(sentences.len(), 3);
-        assert!(!sentences[0].is_code); // "This is a description."
-        assert!(sentences[1].is_code); // code block
-        assert!(!sentences[2].is_code); // "Another sentence."
-    }
-
-    #[test]
-    fn test_empty_string() {
-        let splitter = SentenceSplitter::new();
-        let sentences = splitter.split("");
-        assert!(sentences.is_empty());
-    }
-
-    #[test]
-    fn test_single_word() {
-        let splitter = SentenceSplitter::new();
-        let sentences = splitter.split("Hello");
-        assert_eq!(sentences.len(), 1);
-        assert_eq!(sentences[0].text, "Hello");
-    }
-
-    #[test]
-    fn test_rust_code() {
-        let splitter = SentenceSplitter::new();
-
-        let code = r#"use std::collections::HashMap;
+        let rust_code = r#"use std::collections::HashMap;
 
 pub fn process(data: &str) -> Result<String, Error> {
     let mut map = HashMap::new();
     map.insert("key", data);
     Ok(map.get("key").unwrap().to_string())
 }"#;
+        assert!(splitter.split(rust_code).iter().all(|s| s.is_code));
 
-        let sentences = splitter.split(code);
-
-        // Should be detected as code blocks
-        assert!(sentences.iter().all(|s| s.is_code));
+        let mixed = splitter
+            .split("This is a description.\nfn example() {\n    let x = 1;\n}\nAnother sentence.");
+        assert_eq!(mixed.len(), 3);
+        assert!(!mixed[0].is_code);
+        assert!(mixed[1].is_code);
+        assert!(!mixed[2].is_code);
     }
 
     #[test]
-    fn test_prose_with_abbreviations() {
+    fn tracks_byte_offsets_including_repeated_lines() {
         let splitter = SentenceSplitter::new();
 
-        let text = "Dr. Smith went to the store. He bought milk.";
-        let sentences = splitter.split(text);
+        let two = splitter.split("First. Second.");
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].offset, 0);
 
-        // Unicode segmentation handles abbreviations
-        assert!(!sentences.is_empty());
-    }
-
-    #[test]
-    fn test_offset_tracking() {
-        let splitter = SentenceSplitter::new();
-
-        let text = "First. Second.";
-        let sentences = splitter.split(text);
-
-        assert_eq!(sentences.len(), 2);
-        // First sentence starts at 0
-        assert_eq!(sentences[0].offset, 0);
-    }
-
-    #[test]
-    fn test_repeated_lines_have_stable_offsets() {
-        let splitter = SentenceSplitter::new();
-        let text = "repeat.\nrepeat.\nrepeat.";
-        let sentences = splitter.split(text);
-
-        assert_eq!(sentences.len(), 3);
-        assert_eq!(sentences[0].offset, 0);
-        assert_eq!(sentences[1].offset, 8);
-        assert_eq!(sentences[2].offset, 16);
+        let repeated = splitter.split("repeat.\nrepeat.\nrepeat.");
+        assert_eq!(
+            repeated.iter().map(|s| s.offset).collect::<Vec<_>>(),
+            [0, 8, 16]
+        );
     }
 }

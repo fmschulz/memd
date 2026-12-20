@@ -645,156 +645,109 @@ mod tests {
     }
 
     #[test]
-    fn feature_reranker_bonuses_do_not_dominate_clear_rrf_gaps() {
-        // Raw RRF scores live near weight/(k+rank) with k=60, so a rank-1
-        // both-sources hit (~0.033) and a mid-rank single-source hit
-        // (~0.015) differ by less than any single bonus weight. With
-        // relevance normalized to the candidate-set max, a fresh-but-less-
-        // relevant chunk must NOT outrank a clearly more relevant old one.
+    fn feature_reranker_balances_rrf_recency_and_deterministic_ranking_time() {
         let reranker = FeatureReranker::new(RerankerConfig::default());
-        let now_ms = 1_000_000_000_000i64;
-
-        let chunks = vec![
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(1),
-                rrf_score: 0.0328, // top fused candidate
-                timestamp_created: now_ms - (60 * MS_PER_DAY),
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: None,
-            },
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(2),
-                rrf_score: 0.0151, // weaker candidate, freshly ingested
-                timestamp_created: now_ms,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: None,
-            },
-        ];
-
-        let context = RerankerContext {
-            current_project: None,
-            preferred_types: vec![],
-            now_ms,
-            query_text: None,
-        };
-
-        let results = reranker.rerank(chunks, &context);
+        let now_ms = 1_700_000_000_000i64;
         assert_eq!(
-            results[0].chunk_id,
-            make_chunk_id(1),
-            "recency bonus flipped a 2x relevance gap"
+            RerankerEngine::new(RerankerConfig::default()).mode(),
+            RerankerMode::Feature
         );
-    }
+        assert!(RerankerContext::now()
+            .with_project("")
+            .current_project
+            .is_none());
 
-    #[test]
-    fn feature_reranker_prefers_recent_when_rrf_is_tied() {
-        let reranker = FeatureReranker::new(RerankerConfig::default());
-        let now_ms = 1_000_000_000_000i64;
+        // Clear RRF gap must not be overturned by recency.
+        let rrf_gap = reranker.rerank(
+            vec![
+                ChunkWithMeta {
+                    chunk_id: make_chunk_id(1),
+                    rrf_score: 0.0328,
+                    timestamp_created: now_ms - (60 * MS_PER_DAY),
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: None,
+                },
+                ChunkWithMeta {
+                    chunk_id: make_chunk_id(2),
+                    rrf_score: 0.0151,
+                    timestamp_created: now_ms,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: None,
+                },
+            ],
+            &RerankerContext::at(now_ms),
+        );
+        assert_eq!(rrf_gap[0].chunk_id, make_chunk_id(1));
 
-        let chunks = vec![
+        // Tied RRF breaks by recency and reproduces identical score bits at fixed time.
+        let tied = vec![
             ChunkWithMeta {
                 chunk_id: make_chunk_id(1),
                 rrf_score: 0.5,
                 timestamp_created: now_ms - MS_PER_DAY,
                 project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: None,
+                chunk_type: ChunkType::Message,
+                text: Some("car workshop".to_string()),
             },
             ChunkWithMeta {
                 chunk_id: make_chunk_id(2),
                 rrf_score: 0.5,
                 timestamp_created: now_ms - (30 * MS_PER_DAY),
                 project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: None,
-            },
-        ];
-
-        let context = RerankerContext {
-            current_project: None,
-            preferred_types: vec![],
-            now_ms,
-            query_text: None,
-        };
-
-        let results = reranker.rerank(chunks, &context);
-        assert_eq!(results[0].chunk_id, make_chunk_id(1));
-        assert!(results[0].recency_bonus > results[1].recency_bonus);
-    }
-
-    #[test]
-    fn fixed_ranking_time_reproduces_scores_and_order() {
-        let reranker = FeatureReranker::new(RerankerConfig::default());
-        let now_ms = 1_700_000_000_000i64;
-        let chunks = vec![
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(1),
-                rrf_score: 0.4,
-                timestamp_created: now_ms - MS_PER_DAY,
-                project_id: None,
-                chunk_type: ChunkType::Message,
-                text: Some("car workshop".to_string()),
-            },
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(2),
-                rrf_score: 0.4,
-                timestamp_created: now_ms - (2 * MS_PER_DAY),
-                project_id: None,
                 chunk_type: ChunkType::Message,
                 text: Some("car workshop".to_string()),
             },
         ];
-        let context = RerankerContext::at(now_ms).with_query("car workshop");
-
-        let first = reranker.rerank(chunks.clone(), &context);
-        let second = reranker.rerank(chunks, &context);
-
+        let ctx = RerankerContext::at(now_ms).with_query("car workshop");
+        let first = reranker.rerank(tied.clone(), &ctx);
+        let second = reranker.rerank(tied, &ctx);
+        assert_eq!(first[0].chunk_id, make_chunk_id(1));
+        assert!(first[0].recency_bonus > first[1].recency_bonus);
         assert_eq!(
             first
                 .iter()
-                .map(|row| (&row.chunk_id, row.final_score.to_bits()))
+                .map(|r| (&r.chunk_id, r.final_score.to_bits()))
                 .collect::<Vec<_>>(),
             second
                 .iter()
-                .map(|row| (&row.chunk_id, row.final_score.to_bits()))
+                .map(|r| (&r.chunk_id, r.final_score.to_bits()))
                 .collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn feature_reranker_prefers_query_text_overlap_when_other_features_tie() {
-        let reranker = FeatureReranker::new(query_text_only_config());
-        let chunks = vec![
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(1),
-                rrf_score: 0.5,
-                timestamp_created: 0,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: Some("Maria moved to Boston in 2021 after the semester ended".to_string()),
-            },
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(2),
-                rrf_score: 0.5,
-                timestamp_created: 0,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: Some("The group discussed unrelated travel plans".to_string()),
-            },
-        ];
+    fn query_text_and_cross_encoder_scoring_handle_overlap_stopwords_numbers_and_empty() {
+        let qt = FeatureReranker::new(query_text_only_config());
+        let overlap = qt.rerank(
+            vec![
+                ChunkWithMeta {
+                    chunk_id: make_chunk_id(1),
+                    rrf_score: 0.5,
+                    timestamp_created: 0,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: Some(
+                        "Maria moved to Boston in 2021 after the semester ended".to_string(),
+                    ),
+                },
+                ChunkWithMeta {
+                    chunk_id: make_chunk_id(2),
+                    rrf_score: 0.5,
+                    timestamp_created: 0,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: Some("The group discussed unrelated travel plans".to_string()),
+                },
+            ],
+            &RerankerContext::now().with_query("Where did Maria move in 2021?"),
+        );
+        assert_eq!(overlap[0].chunk_id, make_chunk_id(1));
+        assert!(overlap[0].final_score > overlap[1].final_score);
 
-        let context = RerankerContext::now().with_query("Where did Maria move in 2021?");
-        let results = reranker.rerank(chunks, &context);
-
-        assert_eq!(results[0].chunk_id, make_chunk_id(1));
-        assert!(results[0].final_score > results[1].final_score);
-    }
-
-    #[test]
-    fn query_text_bonus_ignores_stopword_only_overlap() {
-        let reranker = FeatureReranker::new(RerankerConfig {
+        // Stopword-only query does not override higher RRF.
+        let stopword_rr = FeatureReranker::new(RerankerConfig {
             rrf_weight: 1.0,
             recency_weight: 0.0,
             project_weight: 0.0,
@@ -803,59 +756,47 @@ mod tests {
             cross_encoder_weight: 0.0,
             ..Default::default()
         });
-        let chunks = vec![
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(1),
-                rrf_score: 0.6,
-                timestamp_created: 0,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: Some("unrelated content".to_string()),
-            },
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(2),
-                rrf_score: 0.5,
-                timestamp_created: 0,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: Some("the and was for did".to_string()),
-            },
-        ];
+        let sw = stopword_rr.rerank(
+            vec![
+                ChunkWithMeta {
+                    chunk_id: make_chunk_id(1),
+                    rrf_score: 0.6,
+                    timestamp_created: 0,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: Some("unrelated content".to_string()),
+                },
+                ChunkWithMeta {
+                    chunk_id: make_chunk_id(2),
+                    rrf_score: 0.5,
+                    timestamp_created: 0,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: Some("the and was for did".to_string()),
+                },
+            ],
+            &RerankerContext::now().with_query("the and was for did"),
+        );
+        assert_eq!(sw[0].chunk_id, make_chunk_id(1));
 
-        let context = RerankerContext::now().with_query("the and was for did");
-        let results = reranker.rerank(chunks, &context);
-
-        assert_eq!(results[0].chunk_id, make_chunk_id(1));
-    }
-
-    #[test]
-    fn query_text_bonus_counts_numeric_matches() {
-        let reranker = FeatureReranker::new(RerankerConfig::default());
-
-        let with_number = reranker.compute_query_text_bonus(
+        // Numeric overlap and missing text.
+        let default_rr = FeatureReranker::new(RerankerConfig::default());
+        let with_num = default_rr.compute_query_text_bonus(
             "What happened in 2021?",
             Some("They moved apartments in 2021"),
         );
-        let without_number =
-            reranker.compute_query_text_bonus("What happened in 2021?", Some("They moved later"));
-
-        assert!(with_number > without_number);
-        assert!(with_number > 0.0);
-    }
-
-    #[test]
-    fn query_text_bonus_is_zero_without_chunk_text() {
-        let reranker = FeatureReranker::new(RerankerConfig::default());
-
+        let without_num =
+            default_rr.compute_query_text_bonus("What happened in 2021?", Some("They moved later"));
+        assert!(with_num > without_num && with_num > 0.0);
         assert_eq!(
-            reranker.compute_query_text_bonus("Where did Maria move?", None),
+            default_rr.compute_query_text_bonus("Where did Maria move?", None),
             0.0
         );
-    }
+        assert_eq!(interaction_score("", "some text"), 0.0);
+        assert_eq!(interaction_score("query", ""), 0.0);
 
-    #[test]
-    fn cross_encoder_interaction_prefers_token_and_phrase_matches() {
-        let config = RerankerConfig {
+        // Cross-encoder lexical interaction prefers token + phrase match.
+        let ce = CrossEncoderReranker::new(RerankerConfig {
             mode: RerankerMode::CrossEncoder,
             rrf_weight: 0.1,
             recency_weight: 0.0,
@@ -864,50 +805,29 @@ mod tests {
             type_weight: 0.0,
             query_text_weight: 0.0,
             cross_encoder_weight: 1.0,
-        };
-        let reranker = CrossEncoderReranker::new(config);
-
-        let chunks = vec![
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(1),
-                rrf_score: 0.5,
-                timestamp_created: 0,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: Some("hybrid retrieval with cross encoder reranking".to_string()),
-            },
-            ChunkWithMeta {
-                chunk_id: make_chunk_id(2),
-                rrf_score: 0.5,
-                timestamp_created: 0,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: Some("garbage unrelated sentence".to_string()),
-            },
-        ];
-
-        let context = RerankerContext::now().with_query("cross encoder retrieval");
-        let results = reranker.rerank(chunks, &context);
-
-        assert_eq!(results[0].chunk_id, make_chunk_id(1));
-        assert!(results[0].cross_encoder_score > results[1].cross_encoder_score);
-    }
-
-    #[test]
-    fn reranker_engine_uses_feature_by_default() {
-        let engine = RerankerEngine::new(RerankerConfig::default());
-        assert_eq!(engine.mode(), RerankerMode::Feature);
-    }
-
-    #[test]
-    fn reranker_context_with_project_ignores_empty_values() {
-        let context = RerankerContext::now().with_project("");
-        assert!(context.current_project.is_none());
-    }
-
-    #[test]
-    fn interaction_score_is_zero_with_missing_query_or_text() {
-        assert_eq!(interaction_score("", "some text"), 0.0);
-        assert_eq!(interaction_score("query", ""), 0.0);
+        });
+        let ce_res = ce.rerank(
+            vec![
+                ChunkWithMeta {
+                    chunk_id: make_chunk_id(1),
+                    rrf_score: 0.5,
+                    timestamp_created: 0,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: Some("hybrid retrieval with cross encoder reranking".to_string()),
+                },
+                ChunkWithMeta {
+                    chunk_id: make_chunk_id(2),
+                    rrf_score: 0.5,
+                    timestamp_created: 0,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: Some("garbage unrelated sentence".to_string()),
+                },
+            ],
+            &RerankerContext::now().with_query("cross encoder retrieval"),
+        );
+        assert_eq!(ce_res[0].chunk_id, make_chunk_id(1));
+        assert!(ce_res[0].cross_encoder_score > ce_res[1].cross_encoder_score);
     }
 }

@@ -963,8 +963,56 @@ mod tests {
     use crate::{ChunkType, MemoryChunk, MemoryStore, ProjectId, Store, TenantId};
     use tempfile::tempdir;
 
+    fn scope_json(tenant: &str, project: &str) -> String {
+        format!(
+            r#"{{"tenant_id":"{tenant}","project_id":"{project}","interface":"cli","cli_command":"memd","agent_context_output":".memd/context.md","project_dir":"."}}"#
+        )
+    }
+
+    fn write_scope_file(dir: &Path, tenant: &str, project: &str) {
+        std::fs::create_dir_all(dir.join(".memd")).unwrap();
+        std::fs::write(
+            dir.join(".memd/project_scope.json"),
+            scope_json(tenant, project),
+        )
+        .unwrap();
+    }
+
+    fn doctor_inputs(enabled: bool) -> super::super::session_start::AutoScopeInputs {
+        super::super::session_start::AutoScopeInputs {
+            default_tenant: "doc".to_string(),
+            enabled,
+            consolidate: false,
+            owns: std::sync::Arc::new(super::super::scope::owned_by_current_user),
+            home: super::super::scope::canonical_home(),
+        }
+    }
+
+    fn doctor_inputs_at(home: &Path) -> super::super::session_start::AutoScopeInputs {
+        super::super::session_start::AutoScopeInputs {
+            home: Some(home.to_path_buf()),
+            ..doctor_inputs(true)
+        }
+    }
+
+    fn repository_with_subdirectory(root: &Path) -> (PathBuf, PathBuf) {
+        let repo = root.canonicalize().unwrap().join("My-Repo");
+        let sub = repo.join("crates/x");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        (repo, sub)
+    }
+
+    fn home_with_a_scope_and_a_loose_folder(root: &Path) -> (PathBuf, PathBuf) {
+        let home = root.canonicalize().unwrap().join("home");
+        let folder = home.join("Downloads/My-Folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_scope_file(&home, "home_tenant", "home_project");
+        (home, folder)
+    }
+
     #[tokio::test]
-    async fn report_includes_all_sections() {
+    async fn collect_report_binary_check_and_render_text_contract() {
         let dir = tempdir().unwrap();
         let report = collect_report(dir.path(), None).await;
         for key in [
@@ -975,10 +1023,7 @@ mod tests {
             "session_start_hook",
             "project_scope",
         ] {
-            assert!(
-                report.get(key).is_some(),
-                "report missing key: {key} (got {report})"
-            );
+            assert!(report.get(key).is_some(), "report missing key: {key}");
         }
         for key in ["claude_md", "codex_agents_md", "cursor_rules_mdc"] {
             assert!(
@@ -986,10 +1031,84 @@ mod tests {
                 "global_rules missing key: {key}"
             );
         }
+
+        let text = render_text(&report);
+        let status_lines = text
+            .lines()
+            .filter(|l| l.starts_with("[ok]") || l.starts_with("[--]"))
+            .count();
+        assert_eq!(status_lines, 8, "expected 8 status lines, got:\n{text}");
+
+        // Binary check reports path discoverability, current_exe, and version skew.
+        let bin = check_binary();
+        assert!(bin.get("current_exe").is_some());
+        assert!(bin.get("on_path").is_some());
+        assert_eq!(bin["version"], env!("CARGO_PKG_VERSION"));
+        let skew = matches!(
+            bin["path_version"].as_str(),
+            Some(pv) if pv != env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            bin["ok"].as_bool().unwrap_or(false),
+            bin["on_path"].as_str().is_some() && !skew
+        );
+
+        // Text renderer appends per-check fixes and multi-failure footer.
+        let synthetic = json!({
+            "binary": {"ok": false, "on_path": "missing", "current_exe": "?", "version": "test", "fix": "run: make install (from the memd repo)"},
+            "data_dir": {"ok": false, "path": "/tmp/memd-data", "tenant_count": 0, "fresh": false, "fix": "check write permissions on /tmp/memd-data"},
+            "warm_worker": {"ok": true, "status": "not_running", "note": "no warm worker running (started on demand by --warm auto)"},
+            "global_rules": {
+                "claude_md": {"ok": true},
+                "codex_agents_md": {"ok": true},
+                "cursor_rules_mdc": {"ok": true},
+            },
+            "session_start_hook": {"ok": true},
+            "project_scope": {"ok": true, "note": "none yet (the first memd add creates it at the repository root)"},
+        });
+        let rendered = render_text(&synthetic);
+        assert!(rendered.contains(
+            "[--] binary on PATH: missing (vtest; current_exe=?) -> fix: run: make install"
+        ));
+        assert!(rendered.contains(
+            "[--] data dir: /tmp/memd-data (0 tenants) -> fix: check write permissions on /tmp/memd-data"
+        ));
+        assert!(rendered.contains("fix everything: make install (from the memd repo)"));
     }
 
     #[test]
-    fn claude_rules_accepts_marker_in_user_rule() {
+    fn failing_checks_and_claude_rules_detection() {
+        let all_ok = json!({
+            "binary": {"ok": true},
+            "data_dir": {"ok": true},
+            "warm_worker": {"ok": true},
+            "global_rules": {
+                "claude_md": {"ok": true},
+                "codex_agents_md": {"ok": true},
+                "cursor_rules_mdc": {"ok": true},
+            },
+            "session_start_hook": {"ok": true},
+            "project_scope": {"ok": true},
+        });
+        assert!(failing_checks(&all_ok).is_empty());
+
+        let partial_fail = json!({
+            "binary": {"ok": true},
+            "data_dir": {"ok": false},
+            "warm_worker": {"ok": true},
+            "global_rules": {
+                "claude_md": {"ok": false},
+                "codex_agents_md": {"ok": true},
+                "cursor_rules_mdc": {"ok": true},
+            },
+            "session_start_hook": {"ok": true},
+            "project_scope": {"ok": true},
+        });
+        assert_eq!(
+            failing_checks(&partial_fail),
+            vec!["data dir".to_string(), "claude rules".to_string()]
+        );
+
         let home = tempdir().unwrap();
         let rules = home.path().join(".claude/rules");
         std::fs::create_dir_all(&rules).unwrap();
@@ -1004,137 +1123,106 @@ mod tests {
     }
 
     #[test]
-    fn failing_checks_empty_for_all_ok_report() {
-        let report = json!({
-            "binary": {"ok": true},
-            "data_dir": {"ok": true},
-            "warm_worker": {"ok": true},
-            "global_rules": {
-                "claude_md": {"ok": true},
-                "codex_agents_md": {"ok": true},
-                "cursor_rules_mdc": {"ok": true},
-            },
-            "session_start_hook": {"ok": true},
-            "project_scope": {"ok": true},
+    fn session_start_hook_wired_detects_real_hook_shape() {
+        let wired = json!({
+            "hooks": {
+                "SessionStart": [
+                    {"hooks": [{"type": "command", "command": "memd session-start --project-dir ."}]}
+                ]
+            }
         });
-        assert!(failing_checks(&report).is_empty());
-    }
+        assert!(session_start_hook_wired(&wired));
 
-    #[test]
-    fn failing_checks_returns_failed_names_in_order() {
-        let report = json!({
-            "binary": {"ok": true},
-            "data_dir": {"ok": false},
-            "warm_worker": {"ok": true},
-            "global_rules": {
-                "claude_md": {"ok": false},
-                "codex_agents_md": {"ok": true},
-                "cursor_rules_mdc": {"ok": true},
-            },
-            "session_start_hook": {"ok": true},
-            "project_scope": {"ok": true},
-        });
-        assert_eq!(
-            failing_checks(&report),
-            vec!["data dir".to_string(), "claude rules".to_string()]
-        );
-    }
-
-    #[test]
-    fn project_scope_reports_ok_for_valid_file() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            scope_json("alice", "demo"),
-        )
-        .unwrap();
-        let v = check_project_scope(dir.path());
-        assert_eq!(v["ok"], true);
-        assert_eq!(v["tenant_id"], "alice");
-        assert_eq!(v["project_id"], "demo");
-    }
-
-    /// A complete scope file, as `memd init` and session-start write it. The
-    /// doctor reads it the way every other command does, so a file with only
-    /// the two ids is reported as malformed.
-    fn scope_json(tenant: &str, project: &str) -> String {
-        format!(
-            r#"{{"tenant_id":"{tenant}","project_id":"{project}","interface":"cli","cli_command":"memd","agent_context_output":".memd/context.md","project_dir":"."}}"#
-        )
-    }
-
-    fn doctor_inputs(enabled: bool) -> super::super::session_start::AutoScopeInputs {
-        super::super::session_start::AutoScopeInputs {
-            default_tenant: "doc".to_string(),
-            enabled,
-            consolidate: false,
-            owns: std::sync::Arc::new(super::super::scope::owned_by_current_user),
-            home: super::super::scope::canonical_home(),
+        for not_wired in [
+            json!({"comment": "old config used to have memd session-start", "hooks": {"PreToolUse": []}}),
+            json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hello"}]}]}}),
+            json!({}),
+        ] {
+            assert!(!session_start_hook_wired(&not_wired));
         }
     }
 
-    fn repository_with_subdirectory(root: &Path) -> (PathBuf, PathBuf) {
-        let repo = root.canonicalize().unwrap().join("My-Repo");
-        let sub = repo.join("crates/x");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        (repo, sub)
-    }
-
     #[test]
-    fn project_scope_reports_missing_as_fresh_with_the_planned_ids() {
+    fn project_scope_valid_subdir_and_planned_fresh_repo() {
         let dir = tempdir().unwrap();
         let (repo, sub) = repository_with_subdirectory(dir.path());
-        let v = check_project_scope_with(&sub, &doctor_inputs(true));
-        assert_eq!(v["ok"], true);
-        let note = v["note"].as_str().unwrap_or("");
+
+        // 1. Fresh repo with auto-scope enabled reports planned IDs without writing.
+        let fresh = check_project_scope_with(&sub, &doctor_inputs(true));
+        assert_eq!(fresh["ok"], true);
         assert_eq!(
-            note,
+            fresh["note"].as_str().unwrap_or(""),
             format!(
                 "none yet; the first memd add creates it at {} as tenant doc, project my_repo",
                 repo.display()
             )
         );
         assert_eq!(
-            v["path"],
+            fresh["path"],
             repo.join(".memd/project_scope.json").display().to_string()
         );
         assert!(!repo.join(".memd").exists(), "doctor writes nothing");
+
+        // 2. Fresh repo with auto-scope disabled explains why none can be planned.
+        let disabled = check_project_scope_with(&sub, &doctor_inputs(false));
+        assert_eq!(disabled["ok"], true);
+        let note = disabled["note"].as_str().unwrap_or("");
+        assert!(
+            note.contains("MEMD_AUTO_SCOPE=0") && note.contains("none can be planned"),
+            "{note}"
+        );
+
+        // 3. Valid scope at repo root is reported at root and from subdirectory.
+        write_scope_file(&repo, "alice", "demo");
+        let at_root = check_project_scope(&repo);
+        assert_eq!(at_root["ok"], true);
+        assert_eq!(at_root["tenant_id"], "alice");
+        assert_eq!(at_root["project_id"], "demo");
+
+        let from_sub = check_project_scope_with(&sub, &doctor_inputs(true));
+        assert_eq!(from_sub["ok"], true);
+        assert_eq!(
+            from_sub["path"],
+            repo.join(".memd/project_scope.json").display().to_string()
+        );
+        assert_eq!(from_sub["tenant_id"], "alice");
+        assert_eq!(from_sub["project_id"], "demo");
+        assert!(from_sub.get("note").is_none());
     }
 
     #[test]
-    fn project_scope_in_a_subdirectory_reports_the_repository_scope_file() {
+    fn project_scope_malformed_root_and_subdir() {
         let dir = tempdir().unwrap();
         let (repo, sub) = repository_with_subdirectory(dir.path());
         std::fs::create_dir_all(repo.join(".memd")).unwrap();
-        std::fs::write(
-            repo.join(".memd/project_scope.json"),
-            scope_json("alice", "demo"),
-        )
-        .unwrap();
-        let v = check_project_scope_with(&sub, &doctor_inputs(true));
-        assert_eq!(v["ok"], true);
+        std::fs::write(repo.join(".memd/project_scope.json"), "{not json").unwrap();
+
+        let at_root = check_project_scope(&repo);
+        assert_eq!(at_root["ok"], false);
+        assert_eq!(at_root["reason"], "malformed JSON");
         assert_eq!(
-            v["path"],
+            at_root["fix"],
+            "repair or remove .memd/project_scope.json; the next memd add creates a new one"
+        );
+
+        let from_sub = check_project_scope_with(&sub, &doctor_inputs(true));
+        assert_eq!(from_sub["ok"], false);
+        assert_eq!(from_sub["reason"], "malformed JSON");
+        assert_eq!(
+            from_sub["path"],
             repo.join(".memd/project_scope.json").display().to_string()
         );
-        assert_eq!(v["tenant_id"], "alice");
-        assert_eq!(v["project_id"], "demo");
-        assert!(v.get("note").is_none());
     }
 
     #[test]
-    fn project_scope_names_a_scope_file_ignored_because_another_user_owns_it() {
+    fn project_scope_names_foreign_owned_scope_file() {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let shared = root.join("shared");
         let project = shared.join("My-Project");
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(shared.join(".memd")).unwrap();
+        write_scope_file(&shared, "alice", "demo");
         let file = shared.join(".memd/project_scope.json");
-        std::fs::write(&file, scope_json("alice", "demo")).unwrap();
-        // Another user owns the file. The current user owns what is below `root`.
         let (root_dir, foreign) = (root.clone(), file.clone());
         let inputs = super::super::session_start::AutoScopeInputs {
             owns: std::sync::Arc::new(move |path| path.starts_with(&root_dir) && path != foreign),
@@ -1142,7 +1230,6 @@ mod tests {
         };
 
         let v = check_project_scope_with(&project, &inputs);
-
         assert_eq!(v["ok"], true);
         let note = v["note"].as_str().unwrap_or("");
         assert!(
@@ -1153,36 +1240,13 @@ mod tests {
         assert!(v.get("tenant_id").is_some_and(|tenant| tenant != "alice"));
     }
 
-    /// A home that holds a scope file, and a folder below it that is no
-    /// repository and has no scope file of its own.
-    fn home_with_a_scope_and_a_loose_folder(root: &Path) -> (PathBuf, PathBuf) {
-        let home = root.canonicalize().unwrap().join("home");
-        let folder = home.join("Downloads/My-Folder");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::create_dir_all(home.join(".memd")).unwrap();
-        std::fs::write(
-            home.join(".memd/project_scope.json"),
-            scope_json("home_tenant", "home_project"),
-        )
-        .unwrap();
-        (home, folder)
-    }
-
-    fn doctor_inputs_at(home: &Path) -> super::super::session_start::AutoScopeInputs {
-        super::super::session_start::AutoScopeInputs {
-            home: Some(home.to_path_buf()),
-            ..doctor_inputs(true)
-        }
-    }
-
     #[test]
-    fn project_scope_in_a_loose_folder_below_home_reports_the_home_scope_and_the_first_write() {
+    fn project_scope_home_and_loose_folder_notes() {
         let dir = tempdir().unwrap();
         let (home, folder) = home_with_a_scope_and_a_loose_folder(dir.path());
 
+        // 1. Loose folder below home reports home scope and explains first-write behavior.
         let v = check_project_scope_with(&folder, &doctor_inputs_at(&home));
-
-        // A read uses the home scope, and the report says so.
         assert_eq!(v["ok"], true);
         assert_eq!(
             v["path"],
@@ -1190,101 +1254,50 @@ mod tests {
         );
         assert_eq!(v["tenant_id"], "home_tenant");
         assert_eq!(v["project_id"], "home_project");
-        // The note keeps the ids, because the text report prints the note
-        // instead of them, and adds what a first write does.
-        let note = v["note"].as_str().unwrap_or("");
         assert_eq!(
-            note,
+            v["note"].as_str().unwrap_or(""),
             "tenant=home_tenant project=home_project; home scope: the first memd add here \
              creates the scope of this folder"
         );
-    }
 
-    #[test]
-    fn home_scope_note_says_a_flagless_add_fails_where_no_scope_can_be_created() {
-        let dir = tempdir().unwrap();
-        let (home, folder) = home_with_a_scope_and_a_loose_folder(dir.path());
-        let expected = "tenant=home_tenant project=home_project; home scope: no scope can be \
+        // 2. Home itself has no home-scope note.
+        let at_home = check_project_scope_with(&home, &doctor_inputs_at(&home));
+        assert_eq!(at_home["tenant_id"], "home_tenant");
+        assert!(at_home.get("note").is_none(), "{at_home}");
+
+        // 3. Disabled auto-scope or .memd-skip warns that flagless add fails.
+        let blocked_expected =
+            "tenant=home_tenant project=home_project; home scope: no scope can be \
              created here (automatic scopes are off or .memd-skip is present), so a flagless \
              memd add fails; pass --tenant-id";
-
         let disabled = super::super::session_start::AutoScopeInputs {
             enabled: false,
             ..doctor_inputs_at(&home)
         };
-        let v = check_project_scope_with(&folder, &disabled);
-        assert_eq!(v["note"].as_str().unwrap_or(""), expected);
-
+        assert_eq!(
+            check_project_scope_with(&folder, &disabled)["note"]
+                .as_str()
+                .unwrap_or(""),
+            blocked_expected
+        );
         std::fs::write(folder.join(".memd-skip"), "").unwrap();
-        let v = check_project_scope_with(&folder, &doctor_inputs_at(&home));
-        assert_eq!(v["note"].as_str().unwrap_or(""), expected);
-    }
-
-    #[test]
-    fn project_scope_in_the_home_folder_and_below_a_folder_scope_has_no_home_note() {
-        let dir = tempdir().unwrap();
-        let (home, folder) = home_with_a_scope_and_a_loose_folder(dir.path());
-
-        // The home folder itself: the home scope is its own scope.
-        let v = check_project_scope_with(&home, &doctor_inputs_at(&home));
-        assert_eq!(v["tenant_id"], "home_tenant");
-        assert!(v.get("note").is_none(), "{v}");
-
-        // A scope between the folder and home applies to the folder.
-        let between = home.join("Downloads");
-        std::fs::create_dir_all(between.join(".memd")).unwrap();
-        std::fs::write(
-            between.join(".memd/project_scope.json"),
-            scope_json("mid_tenant", "mid_project"),
-        )
-        .unwrap();
-        let v = check_project_scope_with(&folder, &doctor_inputs_at(&home));
-        assert_eq!(v["tenant_id"], "mid_tenant");
-        assert!(v.get("note").is_none(), "{v}");
-    }
-
-    #[test]
-    fn project_scope_says_why_none_can_be_planned() {
-        let dir = tempdir().unwrap();
-        let (_repo, sub) = repository_with_subdirectory(dir.path());
-        let v = check_project_scope_with(&sub, &doctor_inputs(false));
-        assert_eq!(v["ok"], true);
-        let note = v["note"].as_str().unwrap_or("");
-        assert!(note.contains("MEMD_AUTO_SCOPE=0"), "note was: {note}");
-        assert!(note.contains("none can be planned"), "note was: {note}");
-    }
-
-    #[test]
-    fn malformed_repository_scope_is_reported_with_its_path() {
-        let dir = tempdir().unwrap();
-        let (repo, sub) = repository_with_subdirectory(dir.path());
-        std::fs::create_dir_all(repo.join(".memd")).unwrap();
-        std::fs::write(repo.join(".memd/project_scope.json"), "{not json").unwrap();
-        let v = check_project_scope_with(&sub, &doctor_inputs(true));
-        assert_eq!(v["ok"], false);
-        assert_eq!(v["reason"], "malformed JSON");
         assert_eq!(
-            v["path"],
-            repo.join(".memd/project_scope.json").display().to_string()
+            check_project_scope_with(&folder, &doctor_inputs_at(&home))["note"]
+                .as_str()
+                .unwrap_or(""),
+            blocked_expected
         );
+        std::fs::remove_file(folder.join(".memd-skip")).unwrap();
+
+        // 4. Intermediate folder scope supersedes home scope without a home note.
+        write_scope_file(&home.join("Downloads"), "mid_tenant", "mid_project");
+        let mid = check_project_scope_with(&folder, &doctor_inputs_at(&home));
+        assert_eq!(mid["tenant_id"], "mid_tenant");
+        assert!(mid.get("note").is_none(), "{mid}");
     }
 
-    #[test]
-    fn project_scope_reports_malformed_json() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(dir.path().join(".memd/project_scope.json"), "{not json").unwrap();
-        let v = check_project_scope(dir.path());
-        assert_eq!(v["ok"], false);
-        assert_eq!(v["reason"], "malformed JSON");
-        assert_eq!(
-            v["fix"],
-            "repair or remove .memd/project_scope.json; the next memd add creates a new one"
-        );
-    }
-
-    #[test]
-    fn project_id_drift_normalization_ignores_separators() {
+    #[tokio::test]
+    async fn project_id_drift_normalization_and_unrelated_projects() {
         assert_eq!(
             normalize_project_id_for_drift("bester_hosting"),
             normalize_project_id_for_drift("bester-hosting")
@@ -1293,23 +1306,41 @@ mod tests {
             normalize_project_id_for_drift("bester_hosting"),
             normalize_project_id_for_drift("bester-hosting-old")
         );
+
+        let dir = tempdir().unwrap();
+        write_scope_file(dir.path(), "fschulz", "bester_hosting");
+        let store = MemoryStore::new();
+        let tenant = TenantId::new("fschulz").unwrap();
+        store
+            .add(
+                MemoryChunk::new(tenant, "Unrelated memory.", ChunkType::Summary)
+                    .with_project(ProjectId::from("bester-hosting-old")),
+            )
+            .await
+            .unwrap();
+
+        let mut v = check_project_scope(dir.path());
+        enrich_project_scope_memory(&store, &mut v).await;
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["memory"]["configured_project_active_chunks"], 0);
+        assert_eq!(
+            v["memory"]["similar_project_ids"].as_array().unwrap().len(),
+            0
+        );
     }
 
     #[tokio::test]
-    async fn project_scope_warns_on_similar_project_id_with_no_memory() {
+    async fn project_scope_warns_on_similar_project_id_empty_or_dominated() {
         let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            scope_json("fschulz", "bester_hosting"),
-        )
-        .unwrap();
+        write_scope_file(dir.path(), "fschulz", "bester_hosting");
+
+        // 1. Zero chunks under configured project_id, similar hyphenated project exists.
         let store = MemoryStore::new();
         let tenant = TenantId::new("fschulz").unwrap();
         store
             .add(
                 MemoryChunk::new(
-                    tenant,
+                    tenant.clone(),
                     "Useful gateway restore lesson under the hyphenated project id.",
                     ChunkType::Summary,
                 )
@@ -1317,37 +1348,24 @@ mod tests {
             )
             .await
             .unwrap();
-
-        let mut v = check_project_scope(dir.path());
-        enrich_project_scope_memory(&store, &mut v).await;
-
-        assert_eq!(v["ok"], false);
+        let mut empty_v = check_project_scope(dir.path());
+        enrich_project_scope_memory(&store, &mut empty_v).await;
+        assert_eq!(empty_v["ok"], false);
         assert_eq!(
-            v["reason"],
+            empty_v["reason"],
             "configured project_id has little/no memory but similar project IDs exist"
         );
-        assert_eq!(v["memory"]["configured_project_active_chunks"], 0);
+        assert_eq!(empty_v["memory"]["configured_project_active_chunks"], 0);
         assert_eq!(
-            v["memory"]["similar_project_ids"][0]["project_id"],
+            empty_v["memory"]["similar_project_ids"][0]["project_id"],
             "bester-hosting"
         );
-        assert!(v["memory"]["warning"]
+        assert!(empty_v["memory"]["warning"]
             .as_str()
             .unwrap_or_default()
             .contains("bester_hosting"));
-    }
 
-    #[tokio::test]
-    async fn project_scope_warns_when_similar_project_id_dominates_existing_memory() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            scope_json("fschulz", "bester_hosting"),
-        )
-        .unwrap();
-        let store = MemoryStore::new();
-        let tenant = TenantId::new("fschulz").unwrap();
+        // 2. Few chunks under configured project_id, dominated by similar hyphenated project.
         for index in 0..8 {
             store
                 .add(
@@ -1361,7 +1379,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        for index in 0..50 {
+        for index in 1..50 {
             store
                 .add(
                     MemoryChunk::new(
@@ -1374,130 +1392,13 @@ mod tests {
                 .await
                 .unwrap();
         }
-
-        let mut v = check_project_scope(dir.path());
-        enrich_project_scope_memory(&store, &mut v).await;
-
-        assert_eq!(v["ok"], false);
-        assert_eq!(v["memory"]["configured_project_active_chunks"], 8);
+        let mut dom_v = check_project_scope(dir.path());
+        enrich_project_scope_memory(&store, &mut dom_v).await;
+        assert_eq!(dom_v["ok"], false);
+        assert_eq!(dom_v["memory"]["configured_project_active_chunks"], 8);
         assert_eq!(
-            v["memory"]["similar_project_ids"][0]["project_id"],
+            dom_v["memory"]["similar_project_ids"][0]["project_id"],
             "bester-hosting"
         );
-    }
-
-    #[tokio::test]
-    async fn project_scope_does_not_warn_for_unrelated_project_names() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            scope_json("fschulz", "bester_hosting"),
-        )
-        .unwrap();
-        let store = MemoryStore::new();
-        let tenant = TenantId::new("fschulz").unwrap();
-        store
-            .add(
-                MemoryChunk::new(tenant, "Unrelated memory.", ChunkType::Summary)
-                    .with_project(ProjectId::from("bester-hosting-old")),
-            )
-            .await
-            .unwrap();
-
-        let mut v = check_project_scope(dir.path());
-        enrich_project_scope_memory(&store, &mut v).await;
-
-        assert_eq!(v["ok"], true);
-        assert_eq!(v["memory"]["configured_project_active_chunks"], 0);
-        assert_eq!(
-            v["memory"]["similar_project_ids"].as_array().unwrap().len(),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn render_text_emits_stable_ok_dash_prefixes() {
-        let dir = tempdir().unwrap();
-        let report = collect_report(dir.path(), None).await;
-        let text = render_text(&report);
-        // Each check produces a single line; `[ok]` or `[--]` is the
-        // grep contract for human consumers and screen-scrapers.
-        let lines = text
-            .lines()
-            .filter(|l| l.starts_with("[ok]") || l.starts_with("[--]"))
-            .count();
-        assert_eq!(lines, 8, "expected 8 status lines, got:\n{text}");
-    }
-
-    #[test]
-    fn render_text_adds_fixes_and_multi_failure_footer() {
-        let report = json!({
-            "binary": {"ok": false, "on_path": "missing", "current_exe": "?", "version": "test", "fix": "run: make install (from the memd repo)"},
-            "data_dir": {"ok": false, "path": "/tmp/memd-data", "tenant_count": 0, "fresh": false, "fix": "check write permissions on /tmp/memd-data"},
-            "warm_worker": {"ok": true, "status": "not_running", "note": "no warm worker running (started on demand by --warm auto)"},
-            "global_rules": {
-                "claude_md": {"ok": true},
-                "codex_agents_md": {"ok": true},
-                "cursor_rules_mdc": {"ok": true},
-            },
-            "session_start_hook": {"ok": true},
-            "project_scope": {"ok": true, "note": "none yet (the first memd add creates it at the repository root)"},
-        });
-        let text = render_text(&report);
-        assert!(text.contains(
-            "[--] binary on PATH: missing (vtest; current_exe=?) -> fix: run: make install"
-        ));
-        assert!(text.contains("[--] data dir: /tmp/memd-data (0 tenants) -> fix: check write permissions on /tmp/memd-data"));
-        assert!(text.contains("fix everything: make install (from the memd repo)"));
-    }
-
-    #[test]
-    fn session_start_hook_wired_detects_real_hook_shape() {
-        let wired = json!({
-            "hooks": {
-                "SessionStart": [
-                    {"hooks": [{"type": "command", "command": "memd session-start --project-dir ."}]}
-                ]
-            }
-        });
-        assert!(session_start_hook_wired(&wired));
-
-        // String appears outside the SessionStart hook chain → not wired.
-        let stale = json!({
-            "comment": "old config used to have memd session-start",
-            "hooks": {"PreToolUse": []}
-        });
-        assert!(!session_start_hook_wired(&stale));
-
-        // SessionStart array present but no memd command in any inner hook.
-        let unrelated = json!({
-            "hooks": {
-                "SessionStart": [
-                    {"hooks": [{"type": "command", "command": "echo hello"}]}
-                ]
-            }
-        });
-        assert!(!session_start_hook_wired(&unrelated));
-
-        // Empty settings shouldn't false-positive.
-        assert!(!session_start_hook_wired(&json!({})));
-    }
-
-    #[test]
-    fn check_binary_reports_path_discoverability_and_current_exe() {
-        let v = check_binary();
-        // Always present (Option may be null but key exists).
-        assert!(v.get("current_exe").is_some());
-        assert!(v.get("on_path").is_some());
-        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
-        // `ok` reflects on_path AND no version skew against this
-        // process; environment-independent expectation.
-        let skew = matches!(
-            v["path_version"].as_str(),
-            Some(pv) if pv != env!("CARGO_PKG_VERSION")
-        );
-        let expected_ok = v["on_path"].as_str().is_some() && !skew;
-        assert_eq!(v["ok"].as_bool().unwrap_or(false), expected_ok);
     }
 }

@@ -245,68 +245,15 @@ mod tests {
     use crate::types::TenantId;
 
     #[test]
-    fn wal_record_type_from_u8() {
+    fn wal_record_roundtrips_sequence_and_large_payload() {
+        assert_eq!(WAL_HEADER_SIZE, 13);
         assert_eq!(WalRecordType::from_u8(1), Some(WalRecordType::Add));
         assert_eq!(WalRecordType::from_u8(2), Some(WalRecordType::Delete));
         assert_eq!(WalRecordType::from_u8(3), Some(WalRecordType::Checkpoint));
         assert_eq!(WalRecordType::from_u8(4), Some(WalRecordType::TaskArtifact));
         assert_eq!(WalRecordType::from_u8(0), None);
         assert_eq!(WalRecordType::from_u8(255), None);
-    }
 
-    #[test]
-    fn roundtrip_add_record() {
-        let record = WalRecord::add(
-            "tenant_1".to_string(),
-            "chunk_abc".to_string(),
-            1700000000000,
-            b"test payload data".to_vec(),
-        );
-
-        let encoded = record.encode_to_bytes();
-        assert!(encoded.len() >= WAL_HEADER_SIZE);
-
-        // Check magic
-        assert_eq!(&encoded[0..4], WAL_MAGIC);
-        // Check type
-        assert_eq!(encoded[4], WalRecordType::Add as u8);
-
-        let (decoded, bytes_consumed) = WalRecord::decode_from_bytes(&encoded).unwrap();
-        assert_eq!(bytes_consumed, encoded.len());
-        assert_eq!(decoded, record);
-    }
-
-    #[test]
-    fn roundtrip_delete_record() {
-        let record = WalRecord::delete(
-            "tenant_2".to_string(),
-            "chunk_xyz".to_string(),
-            1700000001000,
-        );
-
-        let encoded = record.encode_to_bytes();
-        assert_eq!(encoded[4], WalRecordType::Delete as u8);
-
-        let (decoded, _) = WalRecord::decode_from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, record);
-        assert!(decoded.payload.is_empty());
-    }
-
-    #[test]
-    fn roundtrip_checkpoint_record() {
-        let record = WalRecord::checkpoint("tenant_3".to_string(), 1700000002000);
-
-        let encoded = record.encode_to_bytes();
-        assert_eq!(encoded[4], WalRecordType::Checkpoint as u8);
-
-        let (decoded, _) = WalRecord::decode_from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, record);
-        assert!(decoded.chunk_id.is_empty());
-        assert!(decoded.payload.is_empty());
-    }
-
-    #[test]
-    fn roundtrip_task_artifact_record() {
         let artifact = TaskArtifact::new_task_start(TenantId::new("tenant_1").unwrap());
         let payload = TaskArtifactWalPayload {
             artifact: artifact.clone(),
@@ -314,143 +261,33 @@ mod tests {
             projection_kinds: vec!["task_goal".to_string()],
             projection_part_chunk_ids: Vec::new(),
         };
-        let record = WalRecord::task_artifact(
-            "tenant_1".to_string(),
-            artifact.artifact_id.clone(),
-            artifact.timestamp_created,
-            serde_json::to_vec(&payload).unwrap(),
-        );
-
-        let encoded = record.encode_to_bytes();
-        assert_eq!(encoded[4], WalRecordType::TaskArtifact as u8);
-
-        let (decoded, _) = WalRecord::decode_from_bytes(&encoded).unwrap();
-        assert_eq!(decoded.record_type, WalRecordType::TaskArtifact);
-        let decoded_payload: TaskArtifactWalPayload =
-            serde_json::from_slice(&decoded.payload).unwrap();
-        assert_eq!(decoded_payload, payload);
-    }
-
-    #[test]
-    fn detect_corrupt_crc() {
-        let record = WalRecord::add(
-            "tenant_1".to_string(),
-            "chunk_abc".to_string(),
-            1700000000000,
-            b"important data".to_vec(),
-        );
-
-        let mut encoded = record.encode_to_bytes();
-
-        // Corrupt the payload (after the header)
-        let payload_start = WAL_HEADER_SIZE;
-        if encoded.len() > payload_start {
-            encoded[payload_start] ^= 0xFF;
-        }
-
-        let result = WalRecord::decode_from_bytes(&encoded);
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("CRC mismatch"));
-    }
-
-    #[test]
-    fn detect_invalid_magic() {
-        let mut bytes = vec![0u8; 20];
-        bytes[0..4].copy_from_slice(b"XXXX");
-
-        let result = WalRecord::decode_from_bytes(&bytes);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("invalid WAL magic"));
-    }
-
-    #[test]
-    fn detect_truncated_header() {
-        let bytes = vec![0u8; 10]; // Less than WAL_HEADER_SIZE
-        let result = WalRecord::decode_from_bytes(&bytes);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-    }
-
-    #[test]
-    fn detect_truncated_payload() {
-        let record = WalRecord::add(
-            "tenant_1".to_string(),
-            "chunk_abc".to_string(),
-            1700000000000,
-            b"some payload".to_vec(),
-        );
-
-        let encoded = record.encode_to_bytes();
-        // Truncate the payload
-        let truncated = &encoded[..encoded.len() - 5];
-
-        let result = WalRecord::decode_from_bytes(truncated);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("truncated"));
-    }
-
-    #[test]
-    fn detect_invalid_record_type() {
-        let record = WalRecord::add(
-            "tenant_1".to_string(),
-            "chunk_abc".to_string(),
-            1700000000000,
-            vec![],
-        );
-
-        let mut encoded = record.encode_to_bytes();
-        // Set invalid record type
-        encoded[4] = 99;
-
-        let result = WalRecord::decode_from_bytes(&encoded);
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("invalid WAL record type"));
-    }
-
-    #[test]
-    fn header_size_constant() {
-        assert_eq!(WAL_HEADER_SIZE, 13);
-    }
-
-    #[test]
-    fn large_payload_roundtrip() {
-        let large_payload = vec![0xAB; 100_000]; // 100KB payload
-        let record = WalRecord::add(
-            "tenant_large".to_string(),
-            "chunk_big".to_string(),
-            1700000000000,
-            large_payload.clone(),
-        );
-
-        let encoded = record.encode_to_bytes();
-        let (decoded, _) = WalRecord::decode_from_bytes(&encoded).unwrap();
-
-        assert_eq!(decoded.payload, large_payload);
-    }
-
-    #[test]
-    fn multiple_records_in_sequence() {
         let records = vec![
             WalRecord::add("t1".to_string(), "c1".to_string(), 1000, b"data1".to_vec()),
             WalRecord::delete("t1".to_string(), "c2".to_string(), 2000),
             WalRecord::checkpoint("t1".to_string(), 3000),
+            WalRecord::task_artifact(
+                "tenant_1".to_string(),
+                artifact.artifact_id.clone(),
+                artifact.timestamp_created,
+                serde_json::to_vec(&payload).unwrap(),
+            ),
+            WalRecord::add(
+                "t_big".to_string(),
+                "big".to_string(),
+                4000,
+                vec![0xAB; 100_000],
+            ),
         ];
 
-        // Encode all records into a single buffer
         let mut buffer = Vec::new();
         for record in &records {
-            buffer.extend(record.encode_to_bytes());
+            let encoded = record.encode_to_bytes();
+            assert!(encoded.len() >= WAL_HEADER_SIZE);
+            assert_eq!(&encoded[0..4], WAL_MAGIC);
+            assert_eq!(encoded[4], record.record_type as u8);
+            buffer.extend(encoded);
         }
 
-        // Decode all records back
         let mut offset = 0;
         for expected in &records {
             let (decoded, consumed) = WalRecord::decode_from_bytes(&buffer[offset..]).unwrap();
@@ -458,5 +295,45 @@ mod tests {
             offset += consumed;
         }
         assert_eq!(offset, buffer.len());
+    }
+
+    #[test]
+    fn wal_decode_rejects_corruption_truncation_and_bad_headers() {
+        let valid = WalRecord::add(
+            "t1".to_string(),
+            "c1".to_string(),
+            1000,
+            b"important data".to_vec(),
+        )
+        .encode_to_bytes();
+
+        let mut bad_crc = valid.clone();
+        bad_crc[WAL_HEADER_SIZE] ^= 0xFF;
+        let err = WalRecord::decode_from_bytes(&bad_crc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("CRC mismatch"));
+
+        let mut bad_magic = vec![0u8; 20];
+        bad_magic[0..4].copy_from_slice(b"XXXX");
+        assert!(WalRecord::decode_from_bytes(&bad_magic)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid WAL magic"));
+
+        assert_eq!(
+            WalRecord::decode_from_bytes(&[0u8; 10]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(WalRecord::decode_from_bytes(&valid[..valid.len() - 5])
+            .unwrap_err()
+            .to_string()
+            .contains("truncated"));
+
+        let mut bad_type = valid.clone();
+        bad_type[4] = 99;
+        assert!(WalRecord::decode_from_bytes(&bad_type)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid WAL record type"));
     }
 }

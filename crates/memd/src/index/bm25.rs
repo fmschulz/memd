@@ -671,9 +671,15 @@ impl SparseIndex for Bm25Index {
 mod tests {
     use super::*;
 
+    fn create_test_tenant() -> TenantId {
+        TenantId::new("test_tenant").unwrap()
+    }
+
     #[test]
-    fn bm25_case_and_stemming_are_shared_by_index_and_query() {
+    fn bm25_case_stemming_and_code_identifiers() {
         let tenant = create_test_tenant();
+
+        // Shared analyzer handles case folding and stemming symmetrically for index and query.
         for text in ["error", "Error", "ERROR", "running", "Running", "RUNNING"] {
             let index = Bm25Index::new().unwrap();
             let chunk_id = ChunkId::new();
@@ -691,34 +697,168 @@ mod tests {
                 assert_eq!(hits[0].chunk_id, chunk_id);
             }
         }
+
+        // CamelCase, snake_case, and special-character code tokens are split and searchable.
+        let index = Bm25Index::new().unwrap();
+        let chunk_id = ChunkId::new();
+        index
+            .insert(
+                &tenant,
+                &chunk_id,
+                &[
+                    "The getUserById function returns a User object".to_string(),
+                    "snake_case_function and camelCaseMethod examples".to_string(),
+                    "Error: SQLITE_BUSY at line 42".to_string(),
+                    "fn main() -> Result<(), Error>".to_string(),
+                ],
+            )
+            .unwrap();
+        for query in [
+            "getUserById",
+            "user",
+            "snake",
+            "case",
+            "camel",
+            "method",
+            "SQLITE",
+            "Error",
+        ] {
+            let hits = index.search(&tenant, query, 10).unwrap();
+            assert!(!hits.is_empty(), "should find {query:?}");
+        }
     }
 
     #[test]
-    fn repeated_chunk_indexing_replaces_sentences_without_affecting_other_tenants() {
+    fn insert_batch_replace_delete_tenant_isolation_and_doc_count() {
+        let index = Bm25Index::new().unwrap();
+        let tenant_a = TenantId::new("tenant_a").unwrap();
+        let tenant_b = TenantId::new("tenant_b").unwrap();
+
+        // Single insert + search + score check.
+        let parse_id = ChunkId::new();
+        index
+            .insert(
+                &tenant_a,
+                &parse_id,
+                &[
+                    "function parseJSON() { return JSON.parse(data); }".to_string(),
+                    "Returns parsed data from JSON string".to_string(),
+                ],
+            )
+            .unwrap();
+        let hits = index.search(&tenant_a, "parseJSON", 10).unwrap();
+        assert_eq!(hits[0].chunk_id, parse_id);
+        assert!(hits[0].score > 0.0);
+        assert!(!index
+            .search(&tenant_a, "parsed data", 10)
+            .unwrap()
+            .is_empty());
+
+        // Tenant isolation and doc_count.
+        assert_eq!(index.doc_count(&tenant_a).unwrap(), 2);
+        assert!(index.search(&tenant_b, "parseJSON", 10).unwrap().is_empty());
+
+        // Batch insert.
+        let batch_a = ChunkId::new();
+        let batch_b = ChunkId::new();
+        index
+            .insert_batch(&[
+                (
+                    tenant_a.clone(),
+                    batch_a.clone(),
+                    vec!["alpha parser".into(), "json utility".into()],
+                ),
+                (
+                    tenant_a.clone(),
+                    batch_b.clone(),
+                    vec!["beta formatter".into()],
+                ),
+            ])
+            .unwrap();
+        assert_eq!(
+            index.search(&tenant_a, "alpha", 10).unwrap()[0].chunk_id,
+            batch_a
+        );
+        assert_eq!(
+            index.search(&tenant_a, "formatter", 10).unwrap()[0].chunk_id,
+            batch_b
+        );
+
+        // Re-indexing the same chunk_id replaces its sentences only for that tenant.
+        let shared = ChunkId::new();
+        index
+            .insert(&tenant_a, &shared, &["obsolete".into()])
+            .unwrap();
+        index
+            .insert(&tenant_b, &shared, &["other tenant".into()])
+            .unwrap();
+        index
+            .insert(&tenant_a, &shared, &["replacement".into()])
+            .unwrap();
+        assert!(index.search(&tenant_a, "obsolete", 10).unwrap().is_empty());
+        assert_eq!(
+            index.search(&tenant_a, "replacement", 10).unwrap()[0].chunk_id,
+            shared
+        );
+        assert_eq!(index.doc_count(&tenant_b).unwrap(), 1);
+        assert_eq!(
+            index.search(&tenant_b, "other", 10).unwrap()[0].chunk_id,
+            shared
+        );
+
+        // Delete removes chunk from search.
+        let del_id = ChunkId::new();
+        index
+            .insert(&tenant_a, &del_id, &["deletable content here".into()])
+            .unwrap();
+        assert!(!index.search(&tenant_a, "deletable", 10).unwrap().is_empty());
+        assert!(index.delete(&tenant_a, &del_id).unwrap());
+        assert!(index.search(&tenant_a, "deletable", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn multi_sentence_indexing_and_per_chunk_collapse() {
         let index = Bm25Index::new().unwrap();
         let tenant = create_test_tenant();
-        let other = TenantId::new("other_bm25").unwrap();
-        let chunk_id = ChunkId::new();
+
+        // Sentence index tracking.
+        let indexed = ChunkId::new();
         index
-            .insert(&tenant, &chunk_id, &["obsolete".into()])
+            .insert(
+                &tenant,
+                &indexed,
+                &[
+                    "First sentence about apples".into(),
+                    "Second sentence about kiwis".into(),
+                    "Third sentence about bananas".into(),
+                ],
+            )
+            .unwrap();
+        let kiwi = index.search(&tenant, "kiwis", 10).unwrap();
+        assert_eq!(kiwi[0].sentence_idx, 1);
+
+        // Multi-sentence chunk collapses to one result without hiding distinct chunks.
+        let multi = ChunkId::new();
+        let single = ChunkId::new();
+        index
+            .insert(
+                &tenant,
+                &multi,
+                &[
+                    "oranges are great".into(),
+                    "I really love oranges".into(),
+                    "more oranges please".into(),
+                ],
+            )
             .unwrap();
         index
-            .insert(&other, &chunk_id, &["other tenant".into()])
+            .insert(&tenant, &single, &["oranges once".into()])
             .unwrap();
-        index
-            .insert(&tenant, &chunk_id, &["replacement".into()])
-            .unwrap();
-        assert_eq!(index.doc_count(&tenant).unwrap(), 1);
-        assert!(index.search(&tenant, "obsolete", 10).unwrap().is_empty());
-        assert_eq!(
-            index.search(&tenant, "replacement", 10).unwrap()[0].chunk_id,
-            chunk_id
-        );
-        assert_eq!(index.doc_count(&other).unwrap(), 1);
-        assert_eq!(
-            index.search(&other, "other", 10).unwrap()[0].chunk_id,
-            chunk_id
-        );
+
+        let results = index.search(&tenant, "oranges", 10).unwrap();
+        assert_eq!(results.iter().filter(|r| r.chunk_id == multi).count(), 1);
+        assert_eq!(results.iter().filter(|r| r.chunk_id == single).count(), 1);
+        assert_eq!(results.len(), 2);
     }
 
     #[test]
@@ -733,7 +873,6 @@ mod tests {
             single("Build 18735 failed."),
             single("Use the ai-local profile."),
             single("Thai-localization strings."),
-            // One chunk, several sentences that hold the term.
             vec![
                 "Patched cve-2026-111497 today.".to_string(),
                 "Nothing else changed.".to_string(),
@@ -756,21 +895,13 @@ mod tests {
 
         assert_eq!(find("873", 8, None), Some(vec![ids[0].clone()]));
         assert_eq!(find("ai-local", 8, None), Some(vec![ids[2].clone()]));
-        assert_eq!(
-            find("cve-2026-111497", 8, None),
-            Some(vec![ids[4].clone()]),
-            "a chunk counts once, however many sentences hold the term"
-        );
+        assert_eq!(find("cve-2026-111497", 8, None), Some(vec![ids[4].clone()]));
         for term in ["job_2807", "4410", "alice_dev", "parseJob_2807"] {
             assert_eq!(find(term, 8, None), Some(vec![ids[5].clone()]), "{term}");
         }
         assert_eq!(find("873", 8, Some(&ids[0])), Some(Vec::new()));
         assert_eq!(find("---", 8, None), Some(Vec::new()));
-        assert_eq!(
-            find("873", 0, None),
-            None,
-            "one match exceeds a maximum of 0"
-        );
+        assert_eq!(find("873", 0, None), None);
     }
 
     #[test]
@@ -786,11 +917,10 @@ mod tests {
                 )
                 .unwrap();
         }
-        // One chunk with more sentences than the fetch bound.
         let crowded = ChunkId::new();
-        let sentences = (0..EXACT_TERM_FETCH_BOUND + 5)
+        let sentences: Vec<String> = (0..EXACT_TERM_FETCH_BOUND + 5)
             .map(|n| format!("Line {n} of node_88."))
-            .collect::<Vec<_>>();
+            .collect();
         index.insert(&tenant, &crowded, &sentences).unwrap();
 
         let find = |term: &str, max: usize| {
@@ -799,16 +929,75 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(find("job_7001", 9).map(|ids| ids.len()), Some(9));
-        assert_eq!(find("job_7001", 8), None, "9 chunks exceed a maximum of 8");
-        assert_eq!(
-            find("node_88", 8),
-            None,
-            "the bound was reached, so one chunk is not certain"
-        );
+        assert_eq!(find("job_7001", 8), None);
+        assert_eq!(find("node_88", 8), None);
     }
 
-    fn create_test_tenant() -> TenantId {
-        TenantId::new("test_tenant").unwrap()
+    #[test]
+    fn query_parsing_edge_cases_empty_punctuation_quotes_and_brackets() {
+        let index = Bm25Index::new().unwrap();
+        let tenant = create_test_tenant();
+        index
+            .insert(
+                &tenant,
+                &ChunkId::new(),
+                &[
+                    "Verify user identity with OAuth access tokens".into(),
+                    "Identity verification flow checks token signatures".into(),
+                    "Debbie sat with Stuart and Brent Tarleton on the porch of Tara.".into(),
+                    "Debbie gazed out the window, eager to see her friend arrive.".into(),
+                ],
+            )
+            .unwrap();
+
+        // Empty query never panics.
+        let empty = index.search(&tenant, "", 10);
+        assert!(empty.is_ok() || empty.is_err());
+
+        // Natural-language punctuation and unbalanced quotes do not error.
+        assert!(index
+            .search(&tenant, "How do I verify a user's identity?", 10)
+            .is_ok());
+        assert!(index.search(&tenant, "\"identity verification", 10).is_ok());
+
+        // Benchmark multiple-choice query with brackets falls back cleanly and retrieves matches.
+        let choice_query = "Search Archival Memory, complete the task below:\n\
+These are the events that have already occurred:\n\
+1. Debbie sat with Stuart and Brent Tarleton on the porch of Tara.\n\n\
+Below is a list of possible subsequent events:\n\
+['Debbie gazed out the window, eager to see her friend arrive.', \
+\"Debbie leaned against the fence, excitedly watching for her neighbor's dog.\"]";
+        let results = index.search(&tenant, choice_query, 10).unwrap();
+        assert!(!results.is_empty());
+    }
+
+    #[test]
+    fn persistent_index_reopens_without_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("bm25");
+        let tenant = create_test_tenant();
+        let chunk_id = ChunkId::new();
+        {
+            let index = Bm25Index::with_path(Some(path.clone())).unwrap();
+            index
+                .insert(
+                    &tenant,
+                    &chunk_id,
+                    &["persistent bm25 reopen sentinel".into()],
+                )
+                .unwrap();
+            index.commit().unwrap();
+        }
+        let reopened = (0..200)
+            .find_map(|_| match Bm25Index::with_path(Some(path.clone())) {
+                Ok(index) => Some(index),
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+            })
+            .expect("reopening an existing bm25 directory must succeed");
+        assert!(!reopened.search(&tenant, "sentinel", 10).unwrap().is_empty());
     }
 
     #[cfg(unix)]
@@ -823,7 +1012,7 @@ mod tests {
         {
             let index = Bm25Index::with_path(Some(path.clone())).unwrap();
             index
-                .insert(&tenant, &chunk_id, &["readonly mount token".to_string()])
+                .insert(&tenant, &chunk_id, &["readonly mount token".into()])
                 .unwrap();
             index.commit().unwrap();
         }
@@ -839,399 +1028,10 @@ mod tests {
             .map(|index| index.search(&tenant, "mount", 5).unwrap());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         if writable {
-            return; // root ignores the mode bits; nothing to prove here
+            return;
         }
         let found = found.expect("read-only open must work without a lock file");
         assert_eq!(found[0].chunk_id, chunk_id);
-        assert!(
-            !path.join(".tantivy-meta.lock").exists(),
-            "the read-only open must not create the lock file"
-        );
-    }
-
-    #[test]
-    fn test_insert_and_search() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-
-        let sentences = vec![
-            "function parseJSON() { return JSON.parse(data); }".to_string(),
-            "Returns parsed data from JSON string".to_string(),
-        ];
-
-        index.insert(&tenant, &chunk_id, &sentences).unwrap();
-
-        // Search for parseJSON
-        let results = index.search(&tenant, "parseJSON", 10).unwrap();
-        assert!(!results.is_empty(), "should find parseJSON");
-        assert_eq!(results[0].chunk_id, chunk_id);
-        assert!(results[0].score > 0.0);
-
-        // Search for parsed data
-        let results = index.search(&tenant, "parsed data", 10).unwrap();
-        assert!(!results.is_empty(), "should find 'parsed data'");
-    }
-
-    #[test]
-    fn test_insert_batch_and_search() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_a = ChunkId::new();
-        let chunk_b = ChunkId::new();
-
-        let items = vec![
-            (
-                tenant.clone(),
-                chunk_a.clone(),
-                vec!["alpha parser".to_string(), "json utility".to_string()],
-            ),
-            (
-                tenant.clone(),
-                chunk_b.clone(),
-                vec!["beta formatter".to_string()],
-            ),
-        ];
-        index.insert_batch(&items).unwrap();
-
-        let results = index.search(&tenant, "alpha", 10).unwrap();
-        assert!(!results.is_empty(), "should find batch-inserted chunk");
-        assert_eq!(results[0].chunk_id, chunk_a);
-
-        let results = index.search(&tenant, "formatter", 10).unwrap();
-        assert!(
-            !results.is_empty(),
-            "should find second batch-inserted chunk"
-        );
-        assert_eq!(results[0].chunk_id, chunk_b);
-    }
-
-    #[test]
-    fn test_keyword_exact_match() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-
-        let sentences = vec!["The getUserById function returns a User object".to_string()];
-
-        index.insert(&tenant, &chunk_id, &sentences).unwrap();
-
-        // Identifier should be split: getUserById -> get, user, by, id
-        let results = index.search(&tenant, "getUserById", 10).unwrap();
-        assert!(!results.is_empty(), "should find getUserById");
-
-        // Individual tokens should also match
-        let results = index.search(&tenant, "user", 10).unwrap();
-        assert!(!results.is_empty(), "should find 'user' token");
-    }
-
-    #[test]
-    fn test_tenant_isolation() {
-        let index = Bm25Index::new().unwrap();
-        let tenant_a = TenantId::new("tenant_a").unwrap();
-        let tenant_b = TenantId::new("tenant_b").unwrap();
-        let chunk_id = ChunkId::new();
-
-        let sentences = vec!["secret data for tenant A".to_string()];
-
-        index.insert(&tenant_a, &chunk_id, &sentences).unwrap();
-
-        // Tenant B should not see tenant A's data
-        let results = index.search(&tenant_b, "secret", 10).unwrap();
-        assert!(results.is_empty(), "tenant B should not see tenant A data");
-
-        // Tenant A should see their own data
-        let results = index.search(&tenant_a, "secret", 10).unwrap();
-        assert!(!results.is_empty(), "tenant A should see their data");
-    }
-
-    #[test]
-    fn test_delete() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-
-        let sentences = vec!["deletable content here".to_string()];
-
-        index.insert(&tenant, &chunk_id, &sentences).unwrap();
-
-        // Verify it exists
-        let results = index.search(&tenant, "deletable", 10).unwrap();
-        assert!(!results.is_empty(), "should find before delete");
-
-        // Delete it
-        let deleted = index.delete(&tenant, &chunk_id).unwrap();
-        assert!(deleted, "should return true for successful delete");
-
-        // Verify it's gone.
-        let results = index.search(&tenant, "deletable", 10).unwrap();
-        assert!(results.is_empty(), "should not find after delete");
-    }
-
-    #[test]
-    fn test_multiple_sentences() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-
-        let sentences = vec![
-            "First sentence about apples".to_string(),
-            "Second sentence about oranges".to_string(),
-            "Third sentence about bananas".to_string(),
-        ];
-
-        index.insert(&tenant, &chunk_id, &sentences).unwrap();
-
-        // Search for oranges (sentence index 1)
-        let results = index.search(&tenant, "oranges", 10).unwrap();
-        assert!(!results.is_empty());
-        assert_eq!(
-            results[0].sentence_idx, 1,
-            "should match sentence at index 1"
-        );
-    }
-
-    #[test]
-    fn test_multi_sentence_chunk_collapses_to_one() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let multi = ChunkId::new();
-        let single = ChunkId::new();
-
-        // `multi` matches the query on all three sentences; without the
-        // per-chunk collapse each would take its own slot and the chunk would
-        // be counted three times in downstream RRF fusion. `single` is a
-        // distinct chunk with one matching sentence that must survive collapse.
-        index
-            .insert(
-                &tenant,
-                &multi,
-                &[
-                    "oranges are great".to_string(),
-                    "I really love oranges".to_string(),
-                    "more oranges please".to_string(),
-                ],
-            )
-            .unwrap();
-        index
-            .insert(&tenant, &single, &["oranges once".to_string()])
-            .unwrap();
-
-        let results = index.search(&tenant, "oranges", 10).unwrap();
-        assert_eq!(
-            results.iter().filter(|r| r.chunk_id == multi).count(),
-            1,
-            "a multi-sentence chunk must collapse to a single result"
-        );
-        assert_eq!(
-            results.iter().filter(|r| r.chunk_id == single).count(),
-            1,
-            "a distinct single-sentence chunk must not be collapsed away"
-        );
-        assert_eq!(results.len(), 2, "exactly the two distinct chunks survive");
-    }
-
-    #[test]
-    fn test_code_identifiers() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-
-        let sentences = vec!["snake_case_function and camelCaseMethod examples".to_string()];
-
-        index.insert(&tenant, &chunk_id, &sentences).unwrap();
-
-        // Snake case components should be searchable
-        let results = index.search(&tenant, "snake", 10).unwrap();
-        assert!(!results.is_empty(), "should find 'snake' from snake_case");
-
-        let results = index.search(&tenant, "case", 10).unwrap();
-        assert!(!results.is_empty(), "should find 'case' from snake_case");
-
-        // Camel case components should be searchable
-        let results = index.search(&tenant, "camel", 10).unwrap();
-        assert!(!results.is_empty(), "should find 'camel' from camelCase");
-
-        let results = index.search(&tenant, "method", 10).unwrap();
-        assert!(
-            !results.is_empty(),
-            "should find 'method' from camelCaseMethod"
-        );
-    }
-
-    #[test]
-    fn test_doc_count() {
-        let index = Bm25Index::new().unwrap();
-        let tenant_a = TenantId::new("tenant_a").unwrap();
-        let tenant_b = TenantId::new("tenant_b").unwrap();
-
-        // Insert 3 sentences for tenant_a
-        index
-            .insert(
-                &tenant_a,
-                &ChunkId::new(),
-                &["sentence 1".to_string(), "sentence 2".to_string()],
-            )
-            .unwrap();
-
-        // Insert 1 sentence for tenant_b
-        index
-            .insert(&tenant_b, &ChunkId::new(), &["other".to_string()])
-            .unwrap();
-
-        // Check counts
-        assert_eq!(index.doc_count(&tenant_a).unwrap(), 2);
-        assert_eq!(index.doc_count(&tenant_b).unwrap(), 1);
-    }
-
-    #[test]
-    fn test_empty_query() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-
-        // Empty query should not crash
-        let results = index.search(&tenant, "", 10);
-        // May return error or empty results, but should not panic
-        assert!(results.is_ok() || results.is_err());
-    }
-
-    #[test]
-    fn test_special_characters() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-
-        let sentences = vec![
-            "Error: SQLITE_BUSY at line 42".to_string(),
-            "fn main() -> Result<(), Error>".to_string(),
-        ];
-
-        index.insert(&tenant, &chunk_id, &sentences).unwrap();
-
-        // Should find content with special chars
-        let results = index.search(&tenant, "SQLITE", 10).unwrap();
-        assert!(!results.is_empty(), "should find SQLITE");
-
-        let results = index.search(&tenant, "Error", 10).unwrap();
-        assert!(!results.is_empty(), "should find Error");
-    }
-
-    #[test]
-    fn test_natural_language_query_with_punctuation() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-
-        let sentences = vec![
-            "Verify user identity with OAuth access tokens".to_string(),
-            "Identity verification checks token signatures".to_string(),
-        ];
-        index.insert(&tenant, &chunk_id, &sentences).unwrap();
-
-        let results = index.search(&tenant, "How do I verify a user's identity?", 10);
-        assert!(
-            results.is_ok(),
-            "punctuated natural-language query should not error"
-        );
-    }
-
-    #[test]
-    fn test_unbalanced_quote_query_does_not_error() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-        index
-            .insert(
-                &tenant,
-                &chunk_id,
-                &["identity verification flow".to_string()],
-            )
-            .unwrap();
-
-        let results = index.search(&tenant, "\"identity verification", 10);
-        assert!(results.is_ok(), "unbalanced quote query should not error");
-    }
-
-    #[test]
-    fn test_benchmark_choice_query_with_brackets_does_not_error() {
-        let index = Bm25Index::new().unwrap();
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-        index
-            .insert(
-                &tenant,
-                &chunk_id,
-                &[
-                    "Debbie sat with Stuart and Brent Tarleton on the porch of Tara.".to_string(),
-                    "Debbie gazed out the window, eager to see her friend arrive.".to_string(),
-                ],
-            )
-            .unwrap();
-
-        let query = "Search Archival Memory, complete the task below:\n\
-These are the events that have already occurred:\n\
-1. Debbie sat with Stuart and Brent Tarleton on the porch of Tara.\n\n\
-Below is a list of possible subsequent events:\n\
-['Debbie gazed out the window, eager to see her friend arrive.', \
-\"Debbie leaned against the fence, excitedly watching for her neighbor's dog.\"]";
-
-        let results = index.search(&tenant, query, 10);
-        assert!(
-            results.is_ok(),
-            "benchmark multiple-choice query should not error"
-        );
-        assert!(
-            !results.unwrap().is_empty(),
-            "plain-token fallback should still retrieve matches"
-        );
-    }
-
-    /// Regression test for the "Index already exists" silent-failure bug:
-    /// `Bm25Index::with_path` used to call `Index::create_in_dir`
-    /// unconditionally, so restarting a daemon that had persisted a sparse
-    /// index always failed and silently disabled hybrid search.
-    #[test]
-    fn test_persistent_index_reopens_without_error() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let path = tmp.path().join("bm25");
-
-        let tenant = create_test_tenant();
-        let chunk_id = ChunkId::new();
-
-        {
-            let index = Bm25Index::with_path(Some(path.clone())).unwrap();
-            index
-                .insert(
-                    &tenant,
-                    &chunk_id,
-                    &["persistent bm25 reopen sentinel".to_string()],
-                )
-                .unwrap();
-            index.commit().unwrap();
-            // drop the index; writer lock released
-        }
-
-        // Reopen the same directory. Before the fix this call returned
-        // "Index already exists" and the caller disabled hybrid search.
-        //
-        // The writer lock can still read as busy for an instant: any test in
-        // this binary that spawns a process forks the whole descriptor table,
-        // so a concurrently running child holds an inherited copy of this
-        // lock until it reaches its own `exec`. Retry briefly so a transient
-        // holder is not mistaken for the regression this test guards.
-        let reopened = (0..200)
-            .find_map(|_| match Bm25Index::with_path(Some(path.clone())) {
-                Ok(index) => Some(index),
-                Err(_) => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    None
-                }
-            })
-            .expect("reopening an existing bm25 directory must succeed");
-        let results = reopened.search(&tenant, "sentinel", 10).unwrap();
-        assert!(
-            !results.is_empty(),
-            "reopened index must retain previously indexed documents"
-        );
+        assert!(!path.join(".tantivy-meta.lock").exists());
     }
 }

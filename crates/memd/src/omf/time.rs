@@ -232,117 +232,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_iso_datetime() {
-        let dt = "2024-01-01T00:00:00Z";
-        let ms = parse_iso_datetime(dt).unwrap();
-        assert_eq!(ms, 1704067200000);
-    }
-
-    #[test]
-    fn test_parse_iso_datetime_with_offset() {
-        let dt = "2024-01-01T01:00:00+01:00";
-        let ms = parse_iso_datetime(dt).unwrap();
-        assert_eq!(ms, 1704067200000); // Same as midnight UTC
-    }
-
-    #[test]
-    fn epoch_formats_to_unix_midnight() {
-        assert_eq!(format_rfc3339_ms(0).unwrap(), "1970-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn known_timestamp_matches_expected() {
-        // 2026-04-18T00:00:00Z — Unix seconds 1_776_470_400.
-        let ms: i64 = 1_776_470_400_000;
-        assert_eq!(format_rfc3339_ms(ms).unwrap(), "2026-04-18T00:00:00Z");
-    }
-
-    #[test]
-    fn sub_second_ms_truncates_to_seconds() {
-        // Same second, different ms → same output (seconds precision).
-        let a: i64 = 1_776_470_400_123;
-        let b: i64 = 1_776_470_400_987;
-        assert_eq!(format_rfc3339_ms(a), format_rfc3339_ms(b));
-    }
-
-    #[test]
-    fn leap_day_2024_02_29() {
-        // 2024-02-29T12:34:56Z
-        let ms = 1_709_210_096_000;
-        assert_eq!(format_rfc3339_ms(ms).unwrap(), "2024-02-29T12:34:56Z");
-    }
-
-    #[test]
-    fn pre_epoch_formats_correctly() {
-        // 1969-12-31T23:59:59Z (1s before epoch, negative ms).
-        let ms: i64 = -1_000;
-        assert_eq!(format_rfc3339_ms(ms).unwrap(), "1969-12-31T23:59:59Z");
-    }
-
-    #[test]
-    fn format_date_ms_returns_date_only() {
-        let ms: i64 = 1_776_470_400_000; // 2026-04-18T00:00:00Z
-        assert_eq!(format_date_ms(ms).unwrap(), "2026-04-18");
-    }
-
-    #[test]
-    fn now_utc_rfc3339_is_well_formed() {
-        let s = now_utc_rfc3339();
-        assert_eq!(s.len(), 20, "expected YYYY-MM-DDTHH:MM:SSZ: {s}");
-        assert!(s.ends_with('Z'));
-        assert!(s.chars().nth(4) == Some('-'));
-        assert!(s.chars().nth(10) == Some('T'));
-    }
-
-    #[test]
-    fn century_boundary_2000_03_01() {
-        // 2000-03-01T00:00:00Z (leap-century edge case for Hinnant's algo).
-        let ms = 951_868_800_000;
-        assert_eq!(format_rfc3339_ms(ms).unwrap(), "2000-03-01T00:00:00Z");
-    }
-
-    #[test]
-    fn non_leap_century_2100_03_01() {
-        // 2100-03-01T00:00:00Z (2100 is NOT a leap year — Gregorian rule).
-        // Unix seconds for this date: 4_107_542_400.
-        let ms: i64 = 4_107_542_400_000;
-        assert_eq!(format_rfc3339_ms(ms).unwrap(), "2100-03-01T00:00:00Z");
-    }
-
-    #[test]
-    fn year_after_9999_returns_none() {
-        // 253_402_300_800_000 ms = year 10000 (1 second past 9999-12-31T23:59:59Z).
-        let year_10000: i64 = 253_402_300_800_000;
-        assert!(format_rfc3339_ms(year_10000).is_none());
-        assert!(format_date_ms(year_10000).is_none());
-
-        // Last representable instant in 9999 still formats.
-        let last_9999: i64 = 253_402_300_799_000;
+    fn parse_iso_datetime_handles_utc_and_offsets() {
         assert_eq!(
-            format_rfc3339_ms(last_9999).unwrap(),
-            "9999-12-31T23:59:59Z"
+            parse_iso_datetime("2024-01-01T00:00:00Z").unwrap(),
+            1_704_067_200_000
+        );
+        assert_eq!(
+            parse_iso_datetime("2024-01-01T01:00:00+01:00").unwrap(),
+            1_704_067_200_000
         );
     }
 
     #[test]
-    fn year_before_0001_returns_none() {
-        // civil_from_days handles negative days, but RFC-3339's 4-digit
-        // year bars year 0 and earlier. i64::MIN / 86_400_000 lands well
-        // before year 1.
-        let very_early: i64 = -62_167_219_200_001;
-        assert!(format_rfc3339_ms(very_early).is_none());
+    fn format_rfc3339_and_date_ms_cover_calendar_and_range_boundaries() {
+        for (ms, expected) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (-1_000, "1969-12-31T23:59:59Z"),
+            (951_868_800_000, "2000-03-01T00:00:00Z"),
+            (1_709_210_096_000, "2024-02-29T12:34:56Z"),
+            (1_776_470_400_000, "2026-04-18T00:00:00Z"),
+            (4_107_542_400_000, "2100-03-01T00:00:00Z"),
+            (253_402_300_799_000, "9999-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(format_rfc3339_ms(ms).unwrap(), expected, "ms={ms}");
+        }
+
+        // Sub-second ms truncates to seconds precision.
+        assert_eq!(
+            format_rfc3339_ms(1_776_470_400_123),
+            format_rfc3339_ms(1_776_470_400_987)
+        );
+        assert_eq!(format_date_ms(1_776_470_400_000).unwrap(), "2026-04-18");
+
+        // Years outside 0001..=9999 fail closed with None.
+        let year_10000: i64 = 253_402_300_800_000;
+        assert!(format_rfc3339_ms(year_10000).is_none());
+        assert!(format_date_ms(year_10000).is_none());
+        assert!(format_rfc3339_ms(-62_167_219_200_001).is_none());
     }
 
     #[test]
-    fn now_utc_ms_and_rfc3339_agree_to_the_second() {
-        // Regression guard: now_utc_rfc3339() now shares now_utc_ms()'s
-        // clock read. The two values sampled in quick succession must
-        // describe the same or adjacent wall-clock second.
-        let ms = now_utc_ms();
+    fn now_utc_ms_and_rfc3339_are_well_formed_and_consistent() {
+        let before = now_utc_ms();
         let s = now_utc_rfc3339();
-        assert_eq!(s.len(), 20);
-        // Convert back to a loose range: within 2 seconds.
-        let from_s = format_rfc3339_ms(ms).unwrap();
-        assert_eq!(s, from_s, "both calls must render the same second");
+        let after = now_utc_ms();
+
+        assert_eq!(s.len(), 20, "expected YYYY-MM-DDTHH:MM:SSZ: {s}");
+        assert!(s.ends_with('Z'));
+        assert_eq!(s.chars().nth(4), Some('-'));
+        assert_eq!(s.chars().nth(10), Some('T'));
+        assert!(
+            s == format_rfc3339_ms(before).unwrap() || s == format_rfc3339_ms(after).unwrap(),
+            "now_utc_rfc3339 ({s}) should agree with now_utc_ms ({before}..={after})"
+        );
     }
 }

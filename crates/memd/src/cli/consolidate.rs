@@ -1081,21 +1081,66 @@ mod tests {
     use crate::types::{ChunkStatus, ChunkType, ProjectId};
     use tempfile::tempdir;
 
-    #[test]
-    fn audit_background_consolidation_keeps_data_dir() {
-        let options = ConsolidateOptions {
-            tenant_id: Some("audit".into()),
-            project_id: None,
-            project_dir: "/tmp/project".into(),
+    /// Serialises tests that set the process-global `MOCK_RESPONSE_ENV`.
+    static MOCK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn persistent_store(dir: &Path) -> PersistentStore {
+        let cfg = PersistentStoreConfig {
+            data_dir: dir.to_path_buf(),
+            enable_dense_search: false,
+            enable_hybrid_search: false,
+            ..Default::default()
+        };
+        PersistentStore::open(cfg).expect("open store")
+    }
+
+    fn default_opts(project_dir: PathBuf, project_id: Option<&str>) -> ConsolidateOptions {
+        ConsolidateOptions {
+            tenant_id: Some("t".to_string()),
+            project_id: project_id.map(str::to_string),
+            project_dir,
             max_region: 50,
             dry_run: false,
-            background: true,
+            background: false,
             force: false,
             promote: false,
             legacy_immediate: false,
-        };
+        }
+    }
+
+    fn region_chunk(id: &str, ctx: &[&str]) -> RegionChunk {
+        RegionChunk {
+            chunk_id: id.to_string(),
+            chunk_type: "summary".to_string(),
+            tags: ctx.iter().map(|t| t.to_string()).collect(),
+            timestamp_created: 1,
+            text: "t".to_string(),
+            project_id: None,
+        }
+    }
+
+    fn write_search_log(dir: &Path, filename: &str, chunk_ids: &[&ChunkId]) {
+        let log_dir = dir.join(".memd/search-logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let results: Vec<_> = chunk_ids
+            .iter()
+            .map(|id| json!({"chunk_id": id.to_string()}))
+            .collect();
+        std::fs::write(
+            log_dir.join(filename),
+            serde_json::to_string(&json!({ "results": results })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn background_command_spawn_lock_state_and_tag_helpers() {
+        // 1. Background command preserves --data-dir before subcommand.
+        let mut opts = default_opts("/tmp/project".into(), None);
+        opts.tenant_id = Some("audit".into());
+        opts.background = true;
         let mut command = std::process::Command::new("memd");
-        configure_background_command(&mut command, &options, Some(Path::new("/tmp/custom-store")));
+        configure_background_command(&mut command, &opts, Some(Path::new("/tmp/custom-store")));
         let args = command
             .get_args()
             .map(|value| value.to_str().unwrap())
@@ -1104,27 +1149,38 @@ mod tests {
             &args[..3],
             &["--data-dir", "/tmp/custom-store", "consolidate"]
         );
-    }
 
-    /// Serialises tests that set the process-global `MOCK_RESPONSE_ENV`.
-    static MOCK_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    #[test]
-    fn spawn_lock_is_scope_keyed() {
+        // 2. Spawn lock path is scope-keyed and resists path-traversal scope strings.
         let dir = tempdir().unwrap();
         let a = spawn_lock_path(dir.path(), "default", Some("virosync"));
         assert_eq!(a, spawn_lock_path(dir.path(), "default", Some("virosync")));
         assert_ne!(a, spawn_lock_path(dir.path(), "default", Some("memd")));
         assert_ne!(a, spawn_lock_path(dir.path(), "other", Some("virosync")));
-        // A free-text scope must not shape the filename.
         let hostile = spawn_lock_path(dir.path(), "../../etc", Some("a/b"));
         assert_eq!(hostile.parent(), Some(dir.path()));
+
+        // 3. most_common_ctx_tags ranks frequent tags first.
+        let region = vec![
+            region_chunk("a", &["ctx:file:x", "ctx:subsystem:s"]),
+            region_chunk("b", &["ctx:file:x"]),
+            region_chunk("c", &["ctx:file:y"]),
+        ];
+        let tags = most_common_ctx_tags(&region, 2);
+        assert_eq!(tags[0], "ctx:file:x");
+        assert_eq!(tags.len(), 2);
+
+        // 4. Watermark state file round-trips.
+        let state_path = consolidate_state_path(dir.path());
+        assert_eq!(read_last_consolidation_ms(&state_path), 0);
+        write_last_consolidation_ms(&state_path, 4242).unwrap();
+        assert_eq!(read_last_consolidation_ms(&state_path), 4242);
+
+        // 5. Unstamped search logs are ignored.
+        let id = ChunkId::new();
+        write_search_log(dir.path(), "manual.json", &[&id]);
+        assert!(search_log_chunk_ids(dir.path(), 1000).is_empty());
     }
 
-    /// The consolidate child holds the spawn locks through descriptors whose
-    /// FD_CLOEXEC the parent cleared, and it then execs a consolidator backend.
-    /// Sealing must leave the descriptor open here while stopping it reaching
-    /// that backend, otherwise an orphaned backend keeps the slot forever.
     #[cfg(unix)]
     #[test]
     fn sealing_keeps_the_lock_but_denies_it_to_an_exec() {
@@ -1136,7 +1192,6 @@ mod tests {
             SpawnClaim::Free(guard) => guard.expect("unix claim holds a descriptor"),
             SpawnClaim::Busy => panic!("first claim must succeed"),
         };
-        // The parent hands the descriptor over by clearing the flag.
         let fd = held.as_raw_fd();
         unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
         assert_eq!(
@@ -1151,7 +1206,6 @@ mod tests {
             0,
             "sealing must set close-on-exec so a backend cannot inherit the lock"
         );
-        // Still open, so the flock is still held: a second claim is refused.
         assert!(matches!(
             try_claim_spawn_lock(&path).unwrap(),
             SpawnClaim::Busy
@@ -1159,19 +1213,12 @@ mod tests {
         drop(held);
     }
 
-    /// The per-scope lock bounds one project; this bounds the machine. Claims
-    /// the guards directly rather than through children, so the test adds no
-    /// process to a suite whose other tests hold index locks.
     #[cfg(unix)]
     #[test]
     fn spawn_slots_bound_concurrent_consolidations() {
         let dir = tempdir().unwrap();
         let mut held = Vec::new();
         for slot in 0..SPAWN_SLOTS {
-            // Any test in this binary that spawns a process forks the whole
-            // descriptor table, so a slot can read as busy for the instant
-            // before that child reaches its own `exec`. Retry briefly rather
-            // than mistake that for the ceiling.
             let claimed = (0..200).find_map(|_| {
                 match claim_spawn_slot(dir.path()).expect("claim must not error") {
                     SpawnClaim::Free(guard) => Some(guard.expect("unix claim holds a descriptor")),
@@ -1187,9 +1234,6 @@ mod tests {
             matches!(claim_spawn_slot(dir.path()).unwrap(), SpawnClaim::Busy),
             "a spawn beyond the ceiling must be refused"
         );
-        // Releasing one consolidation lets the next project through. Same
-        // transient-holder allowance as above: a concurrently forked child can
-        // still hold the descriptor released here until it reaches its `exec`.
         held.pop();
         let freed = (0..200).any(|_| {
             if matches!(
@@ -1204,9 +1248,6 @@ mod tests {
         assert!(freed, "releasing a consolidation must free its slot");
     }
 
-    /// The guard is only useful if the lock outlives the parent that took it.
-    /// Hold it across a real `exec`, then prove a second claim is refused while
-    /// that child lives and succeeds once it is gone.
     #[cfg(unix)]
     #[test]
     fn spawn_lock_survives_exec_and_releases_with_the_child() {
@@ -1217,13 +1258,10 @@ mod tests {
             SpawnClaim::Free(guard) => guard.expect("unix claim holds a descriptor"),
             SpawnClaim::Busy => panic!("first claim must succeed"),
         };
-        // Hand the lock over exactly as spawn_background_inner does.
         let mut command = std::process::Command::new("sleep");
         command.arg("30");
         inherit_lock_fds(&mut command, &[&held]);
         let mut child = command.spawn().expect("spawn holder");
-        // The parent's descriptor goes away exactly as it does after a real
-        // background spawn; only the child's inherited copy remains.
         drop(held);
 
         assert!(
@@ -1233,11 +1271,6 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
-        // `FD_CLOEXEC` bounds `exec`, not `fork`: any of the ~1000 tests in this
-        // binary that spawns a process during the claim window inherits the
-        // descriptor until its own exec runs, and holds the lock for that
-        // instant. Allow those transient holders to clear before concluding the
-        // kernel failed to release.
         let released = (0..200).any(|_| {
             if matches!(try_claim_spawn_lock(&path).unwrap(), SpawnClaim::Free(_)) {
                 return true;
@@ -1251,14 +1284,48 @@ mod tests {
         );
     }
 
-    fn persistent_store(dir: &Path) -> PersistentStore {
-        let cfg = PersistentStoreConfig {
-            data_dir: dir.to_path_buf(),
-            enable_dense_search: false,
-            enable_hybrid_search: false,
-            ..Default::default()
-        };
-        PersistentStore::open(cfg).expect("open store")
+    #[test]
+    fn resolve_scope_explicit_legacy_and_foreign_owner_isolation() {
+        use crate::cli::scope::tests::owned_below;
+
+        // 1. Explicit args win.
+        let empty = tempdir().unwrap();
+        let (tenant, project) =
+            resolve_scope(empty.path(), Some("t".to_string()), Some("p".to_string())).unwrap();
+        assert_eq!(tenant, "t");
+        assert_eq!(project.as_deref(), Some("p"));
+
+        // 2. Falls back to legacy config.json.
+        let leg = tempdir().unwrap();
+        std::fs::create_dir_all(leg.path().join(".memd")).unwrap();
+        std::fs::write(
+            leg.path().join(".memd/config.json"),
+            r#"{"tenant_id":"ct","project_id":"cp"}"#,
+        )
+        .unwrap();
+        let (tenant, project) = resolve_scope(leg.path(), None, None).unwrap();
+        assert_eq!(tenant, "ct");
+        assert_eq!(project.as_deref(), Some("cp"));
+
+        // 3. read_scope_file ignores foreign-owned project_scope.json / `.memd`.
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".memd")).unwrap();
+        let scope_file = root.join(".memd/project_scope.json");
+        let legacy_file = root.join(".memd/config.json");
+        std::fs::write(&scope_file, r#"{"tenant_id":"intruder"}"#).unwrap();
+        std::fs::write(&legacy_file, r#"{"tenant_id":"legacy"}"#).unwrap();
+        let tenant_of = |owns: &Owns| read_scope_file(&root, owns).and_then(|s| s.tenant_id);
+
+        assert_eq!(
+            tenant_of(&owned_by_current_user).as_deref(),
+            Some("intruder")
+        );
+        assert_eq!(
+            tenant_of(&owned_below(&root, &[&scope_file])).as_deref(),
+            Some("legacy")
+        );
+        assert_eq!(tenant_of(&owned_below(&root, &[&root.join(".memd")])), None);
     }
 
     #[tokio::test]
@@ -1302,23 +1369,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let result = consolidate_core(
-            &store,
-            ConsolidateOptions {
-                tenant_id: Some("t".into()),
-                project_id: Some("p".into()),
-                project_dir: dir.path().into(),
-                max_region: 50,
-                dry_run: false,
-                background: false,
-                force: true,
-                promote: false,
-                legacy_immediate: false,
-            },
-            &WritingConsolidator(&store, source_id),
-        )
-        .await
-        .unwrap();
+        let mut opts = default_opts(dir.path().into(), Some("p"));
+        opts.force = true;
+        let result = consolidate_core(&store, opts, &WritingConsolidator(&store, source_id))
+            .await
+            .unwrap();
         assert!(result.get("skipped").is_none());
         let watermark = read_last_consolidation_ms(&consolidate_state_path(dir.path()));
         let remaining = collect_region(&store, &tenant, Some("p"), watermark, dir.path(), 50)
@@ -1329,201 +1384,73 @@ mod tests {
             .any(|c| c.text == "arrived during the model call"));
     }
 
-    fn region_chunk(id: &str, ctx: &[&str]) -> RegionChunk {
-        RegionChunk {
-            chunk_id: id.to_string(),
-            chunk_type: "summary".to_string(),
-            tags: ctx.iter().map(|t| t.to_string()).collect(),
-            timestamp_created: 1,
-            text: "t".to_string(),
-            project_id: None,
-        }
-    }
-
-    #[test]
-    fn most_common_ctx_prefers_frequent_tags() {
-        let region = vec![
-            region_chunk("a", &["ctx:file:x", "ctx:subsystem:s"]),
-            region_chunk("b", &["ctx:file:x"]),
-            region_chunk("c", &["ctx:file:y"]),
-        ];
-        let tags = most_common_ctx_tags(&region, 2);
-        assert_eq!(tags[0], "ctx:file:x");
-        assert_eq!(tags.len(), 2);
-    }
-
-    #[test]
-    fn state_roundtrip() {
-        let dir = tempdir().unwrap();
-        let path = consolidate_state_path(dir.path());
-        assert_eq!(read_last_consolidation_ms(&path), 0);
-        write_last_consolidation_ms(&path, 4242).unwrap();
-        assert_eq!(read_last_consolidation_ms(&path), 4242);
-    }
-
     #[tokio::test]
-    async fn recent_search_hit_includes_chunk_created_before_watermark() {
+    async fn region_collection_search_hits_supersession_and_project_isolation() {
         let dir = tempdir().unwrap();
         let store = persistent_store(&dir.path().join("store"));
         let tenant = TenantId::new("t").unwrap();
-        let mut old_chunk = MemoryChunk::new(
+
+        // 1. Old active chunk retrieved after watermark is revived; foreign project hit is excluded.
+        let mut old_active = MemoryChunk::new(
             tenant.clone(),
             "old lesson retrieved after the last consolidation",
             ChunkType::Summary,
         )
         .with_project(ProjectId::from("p"));
-        old_chunk.timestamp_created = 100;
-        let old_id = store.add(old_chunk).await.unwrap();
+        old_active.timestamp_created = 100;
+        let old_active_id = store.add(old_active).await.unwrap();
 
-        let log_dir = dir.path().join(".memd/search-logs");
-        std::fs::create_dir_all(&log_dir).unwrap();
-        std::fs::write(
-            log_dir.join("memd_search_2000.json"),
-            serde_json::to_string(&json!({
-                "results": [{"chunk_id": old_id.to_string()}]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let region = collect_region(&store, &tenant, Some("p"), 1000, dir.path(), 50)
-            .await
-            .unwrap();
-
-        assert_eq!(region.len(), 1, "a recent hit must revive an old chunk");
-        assert_eq!(region[0].chunk_id, old_id.to_string());
-    }
-
-    #[tokio::test]
-    async fn recent_search_hit_excludes_chunk_superseded_after_search() {
-        let dir = tempdir().unwrap();
-        let store = persistent_store(&dir.path().join("store"));
-        let tenant = TenantId::new("t").unwrap();
-        let mut old_chunk = MemoryChunk::new(
+        let mut old_superseded = MemoryChunk::new(
             tenant.clone(),
             "stale lesson retrieved before a later correction",
             ChunkType::Summary,
         )
         .with_project(ProjectId::from("p"));
-        old_chunk.timestamp_created = 100;
-        let old_id = store.add(old_chunk).await.unwrap();
+        old_superseded.timestamp_created = 100;
+        let old_superseded_id = store.add(old_superseded).await.unwrap();
 
-        let log_dir = dir.path().join(".memd/search-logs");
-        std::fs::create_dir_all(&log_dir).unwrap();
-        std::fs::write(
-            log_dir.join("memd_search_2000.json"),
-            serde_json::to_string(&json!({
-                "results": [{"chunk_id": old_id.to_string()}]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        store
-            .update_lifecycle_if_exists(
-                &tenant,
-                &old_id,
-                &LifecycleDelta {
-                    status: Some(ChunkStatus::Superseded),
-                    superseded_by: Some(ChunkId::new()),
-                    lifecycle_updated_at_ms: Some(2500),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        let region = collect_region(&store, &tenant, Some("p"), 1000, dir.path(), 50)
-            .await
-            .unwrap();
-
-        assert!(
-            region.is_empty(),
-            "a recent hit superseded after search must not re-enter consolidation"
-        );
-    }
-
-    #[tokio::test]
-    async fn new_write_excludes_chunk_superseded_before_consolidation() {
-        let dir = tempdir().unwrap();
-        let store = persistent_store(&dir.path().join("store"));
-        let tenant = TenantId::new("t").unwrap();
-        let mut stale_chunk = MemoryChunk::new(
+        let mut new_superseded = MemoryChunk::new(
             tenant.clone(),
             "new lesson corrected before consolidation",
             ChunkType::Summary,
         )
         .with_project(ProjectId::from("p"));
-        stale_chunk.timestamp_created = 2000;
-        let stale_id = store.add(stale_chunk).await.unwrap();
-        store
-            .update_lifecycle_if_exists(
-                &tenant,
-                &stale_id,
-                &LifecycleDelta {
-                    status: Some(ChunkStatus::Superseded),
-                    superseded_by: Some(ChunkId::new()),
-                    lifecycle_updated_at_ms: Some(2500),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        new_superseded.timestamp_created = 2000;
+        let new_superseded_id = store.add(new_superseded).await.unwrap();
+
+        let mut foreign =
+            MemoryChunk::new(tenant.clone(), "foreign project lesson", ChunkType::Summary)
+                .with_project(ProjectId::from("q"));
+        foreign.timestamp_created = 100;
+        let foreign_id = store.add(foreign).await.unwrap();
+
+        write_search_log(
+            dir.path(),
+            "memd_search_2000.json",
+            &[&old_active_id, &old_superseded_id, &foreign_id],
+        );
+
+        for stale_id in [&old_superseded_id, &new_superseded_id] {
+            store
+                .update_lifecycle_if_exists(
+                    &tenant,
+                    stale_id,
+                    &LifecycleDelta {
+                        status: Some(ChunkStatus::Superseded),
+                        superseded_by: Some(ChunkId::new()),
+                        lifecycle_updated_at_ms: Some(2500),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
 
         let region = collect_region(&store, &tenant, Some("p"), 1000, dir.path(), 50)
             .await
             .unwrap();
-
-        assert!(
-            region.is_empty(),
-            "a new write superseded before consolidation must not enter the region"
-        );
-    }
-
-    #[tokio::test]
-    async fn recent_search_hits_reject_foreign_project_chunks() {
-        let dir = tempdir().unwrap();
-        let store = persistent_store(&dir.path().join("store"));
-        let tenant = TenantId::new("t").unwrap();
-        let own_id = store
-            .add(
-                MemoryChunk::new(tenant.clone(), "own project lesson", ChunkType::Summary)
-                    .with_project(ProjectId::from("p")),
-            )
-            .await
-            .unwrap();
-        let foreign_id = store
-            .add(
-                MemoryChunk::new(tenant.clone(), "foreign project lesson", ChunkType::Summary)
-                    .with_project(ProjectId::from("q")),
-            )
-            .await
-            .unwrap();
-
-        let log_dir = dir.path().join(".memd/search-logs");
-        std::fs::create_dir_all(&log_dir).unwrap();
-        std::fs::write(
-            log_dir.join("memd_search_2000.json"),
-            serde_json::to_string(&json!({
-                "results": [
-                    {"chunk_id": own_id.to_string()},
-                    {"chunk_id": foreign_id.to_string()}
-                ]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let region = collect_region(&store, &tenant, Some("p"), 0, dir.path(), 50)
-            .await
-            .unwrap();
-
-        let ids = region
-            .iter()
-            .map(|chunk| chunk.chunk_id.as_str())
-            .collect::<std::collections::HashSet<_>>();
-        assert!(ids.contains(own_id.to_string().as_str()));
-        assert!(!ids.contains(foreign_id.to_string().as_str()));
+        let ids: Vec<&str> = region.iter().map(|c| c.chunk_id.as_str()).collect();
+        assert_eq!(ids, vec![old_active_id.to_string().as_str()]);
     }
 
     #[tokio::test]
@@ -1548,177 +1475,17 @@ mod tests {
         let region = collect_region(&store, &tenant, Some("p"), 1000, dir.path(), SCAN_LIMIT)
             .await
             .unwrap();
-        let actual = region
-            .iter()
-            .map(|chunk| chunk.chunk_id.clone())
-            .collect::<Vec<_>>();
-
+        let actual: Vec<String> = region.into_iter().map(|c| c.chunk_id).collect();
         assert_eq!(actual, expected);
     }
 
-    #[test]
-    fn unstamped_search_log_is_ignored() {
-        let dir = tempdir().unwrap();
-        let log_dir = dir.path().join(".memd/search-logs");
-        std::fs::create_dir_all(&log_dir).unwrap();
-        std::fs::write(
-            log_dir.join("manual.json"),
-            serde_json::to_string(&json!({
-                "results": [{"chunk_id": ChunkId::new().to_string()}]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(search_log_chunk_ids(dir.path(), 1000).is_empty());
-    }
-
-    #[test]
-    fn resolve_scope_prefers_explicit_args() {
-        let dir = tempdir().unwrap();
-        let (tenant, project) =
-            resolve_scope(dir.path(), Some("t".to_string()), Some("p".to_string())).unwrap();
-        assert_eq!(tenant, "t");
-        assert_eq!(project.as_deref(), Some("p"));
-    }
-
-    #[test]
-    fn resolve_scope_reads_config_json() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/config.json"),
-            r#"{"tenant_id":"ct","project_id":"cp"}"#,
-        )
-        .unwrap();
-        let (tenant, project) = resolve_scope(dir.path(), None, None).unwrap();
-        assert_eq!(tenant, "ct");
-        assert_eq!(project.as_deref(), Some("cp"));
-    }
-
-    #[test]
-    fn read_scope_file_ignores_a_scope_that_another_user_owns() {
-        use crate::cli::scope::tests::owned_below;
-
-        let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        std::fs::create_dir_all(root.join(".memd")).unwrap();
-        let scope_file = root.join(".memd/project_scope.json");
-        let legacy_file = root.join(".memd/config.json");
-        std::fs::write(&scope_file, r#"{"tenant_id":"intruder"}"#).unwrap();
-        std::fs::write(&legacy_file, r#"{"tenant_id":"legacy"}"#).unwrap();
-        let tenant = |owns: &Owns| read_scope_file(&root, owns).and_then(|scope| scope.tenant_id);
-
-        // The current user owns both files: the project scope wins.
-        assert_eq!(tenant(&owned_by_current_user).as_deref(), Some("intruder"));
-        // Another user owns the project scope: the legacy file is next.
-        let owns = owned_below(&root, &[&scope_file]);
-        assert_eq!(tenant(&owns).as_deref(), Some("legacy"));
-        // Another user owns the `.memd` directory: there is no scope.
-        let owns = owned_below(&root, &[&root.join(".memd")]);
-        assert_eq!(tenant(&owns), None);
-    }
-
     #[tokio::test]
-    async fn below_threshold_skips_without_force() {
+    async fn below_threshold_dry_run_and_staged_review_lifecycle() {
         let dir = tempdir().unwrap();
         let store = persistent_store(&dir.path().join("store"));
         let tenant = TenantId::new("t").unwrap();
+        let mut ids = Vec::new();
         for i in 0..3 {
-            store
-                .add(
-                    MemoryChunk::new(tenant.clone(), format!("chunk {i}"), ChunkType::Summary)
-                        .with_project(ProjectId::from("p")),
-                )
-                .await
-                .unwrap();
-        }
-        let opts = ConsolidateOptions {
-            tenant_id: Some("t".to_string()),
-            project_id: Some("p".to_string()),
-            project_dir: dir.path().to_path_buf(),
-            max_region: 50,
-            dry_run: false,
-            background: false,
-            force: false,
-            promote: false,
-            legacy_immediate: false,
-        };
-        let consolidator = MockEnvConsolidator;
-        let result = consolidate_core(&store, opts, &consolidator).await.unwrap();
-        assert_eq!(result["skipped"], "below_threshold");
-    }
-
-    #[tokio::test]
-    async fn consolidate_writes_and_tombstones() {
-        let dir = tempdir().unwrap();
-        let store = persistent_store(&dir.path().join("store"));
-        let tenant = TenantId::new("t").unwrap();
-        let mut ids = Vec::new();
-        for i in 0..12 {
-            let id = store
-                .add(
-                    MemoryChunk::new(
-                        tenant.clone(),
-                        format!("duplicate lesson {i}: cache keys must be tenant-scoped"),
-                        ChunkType::Summary,
-                    )
-                    .with_project(ProjectId::from("p"))
-                    .with_tags(vec!["ctx:subsystem:cache".to_string()]),
-                )
-                .await
-                .unwrap();
-            ids.push(id.to_string());
-        }
-        let ids_json = serde_json::to_string(&ids).unwrap();
-        let response = format!(
-            r#"[{{"text":"Cache keys must be tenant-scoped.","agent_action":"Reuse tenant-scoped keys when repairing this cache failure.","evidence":{ids_json},"confidence":0.9,"supersedes":{ids_json},"priority":8}}]"#,
-        );
-        let _guard = MOCK_ENV_LOCK.lock().await;
-        std::env::set_var(crate::consolidate::MOCK_RESPONSE_ENV, &response);
-
-        let opts = ConsolidateOptions {
-            tenant_id: Some("t".to_string()),
-            project_id: Some("p".to_string()),
-            project_dir: dir.path().to_path_buf(),
-            max_region: 50,
-            dry_run: false,
-            background: false,
-            force: false,
-            promote: true,
-            legacy_immediate: false,
-        };
-        let consolidator = MockEnvConsolidator;
-        let result = consolidate_core(&store, opts, &consolidator).await.unwrap();
-        std::env::remove_var(crate::consolidate::MOCK_RESPONSE_ENV);
-
-        assert_eq!(result["consolidated"], 1);
-        assert_eq!(result["tombstoned"], 12);
-        // Project-scoped runs must not warn about tenant-wide writes.
-        assert!(result.get("warning").is_none());
-
-        // Sources are now superseded; the consolidated chunk carries
-        // the provenance tag.
-        let new_id = result["new_chunk_ids"][0].as_str().unwrap();
-        let consolidated = store
-            .get(&tenant, &ChunkId::parse(new_id).unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(consolidated.tags.iter().any(|t| t == "kind:consolidated"));
-        assert!(consolidated
-            .tags
-            .iter()
-            .any(|t| t.starts_with("ctx:subsystem:cache")));
-    }
-
-    #[tokio::test]
-    async fn consolidate_stages_by_default_without_hiding_sources() {
-        let dir = tempdir().unwrap();
-        let store = persistent_store(&dir.path().join("store"));
-        let tenant = TenantId::new("t").unwrap();
-        let mut ids = Vec::new();
-        for i in 0..12 {
             ids.push(
                 store
                     .add(
@@ -1734,6 +1501,43 @@ mod tests {
                     .to_string(),
             );
         }
+
+        // 1. Below threshold skips without --force.
+        let skipped = consolidate_core(
+            &store,
+            default_opts(dir.path().to_path_buf(), Some("p")),
+            &MockEnvConsolidator,
+        )
+        .await
+        .unwrap();
+        assert_eq!(skipped["skipped"], "below_threshold");
+
+        // 2. Above threshold dry-run emits prompt without invoking LLM.
+        for i in 3..12 {
+            ids.push(
+                store
+                    .add(
+                        MemoryChunk::new(
+                            tenant.clone(),
+                            format!("staged lesson {i}: preserve the source until review"),
+                            ChunkType::Summary,
+                        )
+                        .with_project(ProjectId::from("p")),
+                    )
+                    .await
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let mut dry_opts = default_opts(dir.path().to_path_buf(), Some("p"));
+        dry_opts.dry_run = true;
+        let dry = consolidate_core(&store, dry_opts, &MockEnvConsolidator)
+            .await
+            .unwrap();
+        assert_eq!(dry["dry_run"], true);
+        assert!(dry["prompt"].as_str().unwrap().contains("CHUNKS:"));
+
+        // 3. Default run (promote=false) stages candidate without hiding Final sources.
         let ids_json = serde_json::to_string(&ids).unwrap();
         let response = format!(
             r#"[{{"text":"Sources remain visible until explicit review.","agent_action":"Verify the staged candidate before accepting its replacement.","evidence":{ids_json},"confidence":0.9,"supersedes":{ids_json},"priority":7}}]"#,
@@ -1742,17 +1546,7 @@ mod tests {
         std::env::set_var(crate::consolidate::MOCK_RESPONSE_ENV, &response);
         let result = consolidate_core(
             &store,
-            ConsolidateOptions {
-                tenant_id: Some("t".to_string()),
-                project_id: Some("p".to_string()),
-                project_dir: dir.path().to_path_buf(),
-                max_region: 50,
-                dry_run: false,
-                background: false,
-                force: false,
-                promote: false,
-                legacy_immediate: false,
-            },
+            default_opts(dir.path().to_path_buf(), Some("p")),
             &MockEnvConsolidator,
         )
         .await
@@ -1763,13 +1557,16 @@ mod tests {
         assert_eq!(result["staged"], 1);
         assert_eq!(result["consolidated"], 0);
         assert_eq!(result["tombstoned"], 0);
-        for source_id in ids {
-            let source = store
-                .metadata()
-                .get(&tenant, &ChunkId::parse(&source_id).unwrap())
-                .unwrap()
-                .unwrap();
-            assert_eq!(source.status, ChunkStatus::Final);
+        for source_id in &ids {
+            assert_eq!(
+                store
+                    .metadata()
+                    .get(&tenant, &ChunkId::parse(source_id).unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                ChunkStatus::Final
+            );
         }
         let candidate_id = ChunkId::parse(
             result["candidate_chunk_ids"][0]
@@ -1805,124 +1602,123 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dry_run_emits_prompt_without_calling_llm() {
-        let dir = tempdir().unwrap();
-        let store = persistent_store(&dir.path().join("store"));
-        let tenant = TenantId::new("t").unwrap();
-        for i in 0..12 {
-            store
-                .add(
-                    MemoryChunk::new(tenant.clone(), format!("chunk {i}"), ChunkType::Summary)
-                        .with_project(ProjectId::from("p")),
-                )
-                .await
-                .unwrap();
-        }
-        let opts = ConsolidateOptions {
-            tenant_id: Some("t".to_string()),
-            project_id: Some("p".to_string()),
-            project_dir: dir.path().to_path_buf(),
-            max_region: 50,
-            dry_run: true,
-            background: false,
-            force: false,
-            promote: false,
-            legacy_immediate: false,
-        };
-        // A mock with no response env set must NOT be invoked.
-        let consolidator = MockEnvConsolidator;
-        let result = consolidate_core(&store, opts, &consolidator).await.unwrap();
-        assert_eq!(result["dry_run"], true);
-        assert!(result["prompt"].as_str().unwrap().contains("CHUNKS:"));
-    }
-
-    #[tokio::test]
-    async fn explicit_tenant_ignores_scope_file_project() {
-        let dir = tempdir().unwrap();
-        // cwd scope file names another tenant/project; an explicit
-        // --tenant-id must not inherit its project_id, so the region
-        // stays tenant-wide (the old code narrowed it to 0 chunks).
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        std::fs::write(
-            dir.path().join(".memd/project_scope.json"),
-            r#"{"tenant_id":"other_tenant","project_id":"other_project"}"#,
-        )
-        .unwrap();
-        let store = persistent_store(&dir.path().join("store"));
-        let tenant = TenantId::new("t").unwrap();
-        let mut ids = Vec::new();
-        for i in 0..12 {
-            let id = store
-                .add(
-                    MemoryChunk::new(tenant.clone(), format!("lesson {i}"), ChunkType::Summary)
-                        .with_project(ProjectId::from("p")),
-                )
-                .await
-                .unwrap();
-            ids.push(id.to_string());
-        }
-        let ids_json = serde_json::to_string(&ids).unwrap();
-        let response = format!(
-            r#"[{{"text":"One tenant-wide lesson.","agent_action":"Reuse this tenant-wide lesson only after checking its sources.","evidence":{ids_json},"confidence":0.9,"supersedes":{ids_json},"priority":8}}]"#,
-        );
+    async fn consolidate_promote_project_tombstones_and_tenant_wide_preserves_sources() {
         let _guard = MOCK_ENV_LOCK.lock().await;
-        std::env::set_var(crate::consolidate::MOCK_RESPONSE_ENV, &response);
-        let opts = ConsolidateOptions {
-            tenant_id: Some("t".to_string()),
-            project_id: None,
-            project_dir: dir.path().to_path_buf(),
-            max_region: 50,
-            dry_run: false,
-            background: false,
-            force: false,
-            promote: true,
-            legacy_immediate: false,
-        };
-        let result = consolidate_core(&store, opts.clone(), &MockEnvConsolidator)
+
+        // 1. Project-scoped promote writes consolidated chunk with provenance and tombstones sources.
+        let pdir = tempdir().unwrap();
+        let pstore = persistent_store(&pdir.path().join("store"));
+        let tenant = TenantId::new("t").unwrap();
+        let mut pids = Vec::new();
+        for i in 0..12 {
+            pids.push(
+                pstore
+                    .add(
+                        MemoryChunk::new(
+                            tenant.clone(),
+                            format!("duplicate lesson {i}: cache keys must be tenant-scoped"),
+                            ChunkType::Summary,
+                        )
+                        .with_project(ProjectId::from("p"))
+                        .with_tags(vec!["ctx:subsystem:cache".to_string()]),
+                    )
+                    .await
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let pids_json = serde_json::to_string(&pids).unwrap();
+        let presp = format!(
+            r#"[{{"text":"Cache keys must be tenant-scoped.","agent_action":"Reuse tenant-scoped keys when repairing this cache failure.","evidence":{pids_json},"confidence":0.9,"supersedes":{pids_json},"priority":8}}]"#,
+        );
+        std::env::set_var(crate::consolidate::MOCK_RESPONSE_ENV, &presp);
+        let mut popts = default_opts(pdir.path().to_path_buf(), Some("p"));
+        popts.promote = true;
+        let pres = consolidate_core(&pstore, popts, &MockEnvConsolidator)
             .await
             .unwrap();
         std::env::remove_var(crate::consolidate::MOCK_RESPONSE_ENV);
 
-        // Old behavior borrowed "other_project" from the scope file:
-        // region_size 0 -> skipped:below_threshold.
-        assert_eq!(result["region_size"], 12);
-        assert_eq!(result["consolidated"], 1);
-        assert!(result["project_id"].is_null());
-        assert!(result["warning"]
+        assert_eq!(pres["consolidated"], 1);
+        assert_eq!(pres["tombstoned"], 12);
+        assert!(pres.get("warning").is_none());
+        let new_id = pres["new_chunk_ids"][0].as_str().unwrap();
+        let consolidated = pstore
+            .get(&tenant, &ChunkId::parse(new_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(consolidated.tags.iter().any(|t| t == "kind:consolidated"));
+        assert!(consolidated
+            .tags
+            .iter()
+            .any(|t| t.starts_with("ctx:subsystem:cache")));
+
+        // 2. Explicit --tenant-id ignores cwd scope file project, warns, and keeps project sources active.
+        let tdir = tempdir().unwrap();
+        std::fs::create_dir_all(tdir.path().join(".memd")).unwrap();
+        std::fs::write(
+            tdir.path().join(".memd/project_scope.json"),
+            r#"{"tenant_id":"other_tenant","project_id":"other_project"}"#,
+        )
+        .unwrap();
+        let tstore = persistent_store(&tdir.path().join("store"));
+        let mut tids = Vec::new();
+        for i in 0..12 {
+            tids.push(
+                tstore
+                    .add(
+                        MemoryChunk::new(tenant.clone(), format!("lesson {i}"), ChunkType::Summary)
+                            .with_project(ProjectId::from("p")),
+                    )
+                    .await
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let tids_json = serde_json::to_string(&tids).unwrap();
+        let tresp = format!(
+            r#"[{{"text":"One tenant-wide lesson.","agent_action":"Reuse this tenant-wide lesson only after checking its sources.","evidence":{tids_json},"confidence":0.9,"supersedes":{tids_json},"priority":8}}]"#,
+        );
+        std::env::set_var(crate::consolidate::MOCK_RESPONSE_ENV, &tresp);
+        let mut topts = default_opts(tdir.path().to_path_buf(), None);
+        topts.promote = true;
+        let tres = consolidate_core(&tstore, topts.clone(), &MockEnvConsolidator)
+            .await
+            .unwrap();
+        std::env::remove_var(crate::consolidate::MOCK_RESPONSE_ENV);
+
+        assert_eq!(tres["region_size"], 12);
+        assert_eq!(tres["consolidated"], 1);
+        assert!(tres["project_id"].is_null());
+        assert!(tres["warning"]
             .as_str()
             .unwrap()
             .contains("project-scoped searches"));
-        assert_eq!(result["tombstoned"], 0);
-        let new_id = ChunkId::parse(result["new_chunk_ids"][0].as_str().unwrap()).unwrap();
-        let tenant_wide = store.get(&tenant, &new_id).await.unwrap().unwrap();
+        assert_eq!(tres["tombstoned"], 0);
+        let tw_id = ChunkId::parse(tres["new_chunk_ids"][0].as_str().unwrap()).unwrap();
+        let tenant_wide = tstore.get(&tenant, &tw_id).await.unwrap().unwrap();
         assert!(tenant_wide
             .tags
             .iter()
-            .any(|tag| tag.starts_with("derives_from:")));
+            .any(|t| t.starts_with("derives_from:")));
         assert!(!tenant_wide
             .tags
             .iter()
-            .any(|tag| tag.starts_with("supersedes:")));
+            .any(|t| t.starts_with("supersedes:")));
 
-        // A tenant-wide synthesis is additional machine-wide knowledge, not
-        // a project-visible replacement. Its project-scoped sources must stay
-        // active until a replacement exists in the same project scope.
-        for id in &ids {
-            let resolved = store
+        for id in &tids {
+            let resolved = tstore
                 .get_with_lifecycle(&tenant, &ChunkId::parse(id).unwrap())
                 .await
                 .unwrap()
                 .expect("tenant-wide source remains stored");
-            assert_eq!(
-                resolved.status,
-                ChunkStatus::Final,
-                "tenant-wide consolidation must retain project source {id}"
-            );
+            assert_eq!(resolved.status, ChunkStatus::Final);
             assert!(resolved.lifecycle.superseded_by.is_none());
         }
 
-        let response = handle_memory_search(
-            &store,
+        let search_resp = handle_memory_search(
+            &tstore,
             SearchParams {
                 tenant_id: "t".to_string(),
                 project_id: Some("p".to_string()),
@@ -1933,22 +1729,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let text = response["content"][0]["text"].as_str().unwrap();
-        let payload: Value = serde_json::from_str(text).unwrap();
-        let hits = payload["results"]
+        let payload: Value =
+            serde_json::from_str(search_resp["content"][0]["text"].as_str().unwrap()).unwrap();
+        let hits: std::collections::HashSet<&str> = payload["results"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|row| row["chunk_id"].as_str())
-            .collect::<std::collections::HashSet<_>>();
-        for id in &ids {
-            assert!(
-                hits.contains(id.as_str()),
-                "project search must retain tenant-wide source {id}"
-            );
+            .collect();
+        for id in &tids {
+            assert!(hits.contains(id.as_str()), "missing {id}");
         }
 
-        let repeated = consolidate_core(&store, opts, &MockEnvConsolidator)
+        let repeated = consolidate_core(&tstore, topts, &MockEnvConsolidator)
             .await
             .unwrap();
         assert_eq!(repeated["skipped"], "below_threshold");

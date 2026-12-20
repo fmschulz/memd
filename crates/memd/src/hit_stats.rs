@@ -363,111 +363,6 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn record(chunk_id: &str, ts_ms: i64, rendered: bool) -> HitRecord {
-        HitRecord {
-            ts_ms,
-            chunk_id: chunk_id.to_string(),
-            tenant_id: "t".to_string(),
-            project_id: Some("p".to_string()),
-            query_mode: "find-failures".to_string(),
-            rank: 0,
-            score: 0.5,
-            rendered,
-        }
-    }
-
-    #[test]
-    fn record_hits_skips_without_memd_dir() {
-        let dir = tempdir().unwrap();
-        record_hits_in(dir.path(), &[record("c1", now_ms(), true)]);
-        assert!(!dir.path().join(HIT_LOG_REL_PATH).exists());
-    }
-
-    #[test]
-    fn record_hits_appends_one_line_per_record() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        let now = now_ms();
-        record_hits_in(
-            dir.path(),
-            &[record("c1", now, true), record("c2", now, false)],
-        );
-        record_hits_in(dir.path(), &[record("c1", now, true)]);
-        let text = std::fs::read_to_string(dir.path().join(HIT_LOG_REL_PATH)).unwrap();
-        assert_eq!(text.lines().count(), 3);
-    }
-
-    #[test]
-    fn aggregate_groups_by_chunk_within_window() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        let now = now_ms();
-        record_hits_in(
-            dir.path(),
-            &[
-                record("c1", now, true),
-                record("c1", now, false),
-                record("c2", now, true),
-                // Outside a 7-day window.
-                record("c3", now - 30 * 86_400_000, true),
-            ],
-        );
-        let stats = aggregate_hits_in(dir.path(), 7, DEFAULT_SUMMARY_TTL_MS);
-        assert_eq!(stats["c1"].exposure_count, 2);
-        assert_eq!(stats["c1"].rendered_count, 1);
-        assert_eq!(stats["c2"].exposure_count, 1);
-        assert!(!stats.contains_key("c3"), "old record excluded by window");
-    }
-
-    #[test]
-    fn aggregate_respects_cache_ttl() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        let now = now_ms();
-        record_hits_in(dir.path(), &[record("c1", now, true)]);
-        // Prime the cache.
-        let first = aggregate_hits_in(dir.path(), 7, DEFAULT_SUMMARY_TTL_MS);
-        assert_eq!(first["c1"].exposure_count, 1);
-
-        // New hits land in the log but the cache is still fresh, so a
-        // re-aggregate within the TTL returns the stale (cached) value.
-        record_hits_in(dir.path(), &[record("c1", now, true)]);
-        let cached = aggregate_hits_in(dir.path(), 7, DEFAULT_SUMMARY_TTL_MS);
-        assert_eq!(cached["c1"].exposure_count, 1, "fresh cache reused");
-
-        // With a zero TTL the cache is always stale, so the log is
-        // re-scanned and the new hit is visible.
-        let rescanned = aggregate_hits_in(dir.path(), 7, 0);
-        assert_eq!(rescanned["c1"].exposure_count, 2, "expired cache rescanned");
-    }
-
-    #[test]
-    fn oversized_records_are_dropped_to_preserve_atomic_append() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        let now = now_ms();
-        let mut huge = record("ok", now, true);
-        // Forge a chunk_id over the 4 KiB boundary; the JSON line
-        // therefore exceeds MAX_RECORD_BYTES.
-        huge.chunk_id = "x".repeat(MAX_RECORD_BYTES + 100);
-        record_hits_in(dir.path(), &[huge, record("ok2", now, true)]);
-        let text = std::fs::read_to_string(dir.path().join(HIT_LOG_REL_PATH)).unwrap();
-        assert_eq!(text.lines().count(), 1, "oversized line must be dropped");
-        for line in text.lines() {
-            assert!(
-                line.len() < MAX_RECORD_BYTES,
-                "every persisted line must stay under the atomic-append boundary"
-            );
-        }
-    }
-
-    #[test]
-    fn aggregate_missing_log_is_empty() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
-        assert!(aggregate_hits_in(dir.path(), 7, DEFAULT_SUMMARY_TTL_MS).is_empty());
-    }
-
     fn record_in(chunk_id: &str, ts_ms: i64, rendered: bool, project: &str) -> HitRecord {
         HitRecord {
             ts_ms,
@@ -481,23 +376,92 @@ mod tests {
         }
     }
 
+    fn record(chunk_id: &str, ts_ms: i64, rendered: bool) -> HitRecord {
+        record_in(chunk_id, ts_ms, rendered, "p")
+    }
+
     #[test]
-    fn record_to_data_dir_writes_log_directly_under_data_dir() {
-        // Central-log writes target `<data_dir>/retrieval_exposures.jsonl`, with no
-        // `.memd/data` suffix and no project-root `.memd` guard (the store
-        // data_dir is always present).
+    fn project_hit_log_guard_append_and_oversized_drop() {
+        let dir = tempdir().unwrap();
+        let now = now_ms();
+
+        // Skips silently when `.memd` does not exist.
+        record_hits_in(dir.path(), &[record("c1", now, true)]);
+        assert!(!dir.path().join(HIT_LOG_REL_PATH).exists());
+
+        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
+        assert!(aggregate_hits_in(dir.path(), 7, DEFAULT_SUMMARY_TTL_MS).is_empty());
+
+        record_hits_in(
+            dir.path(),
+            &[record("c1", now, true), record("c2", now, false)],
+        );
+        let mut huge = record("ok", now, true);
+        huge.chunk_id = "x".repeat(MAX_RECORD_BYTES + 100);
+        record_hits_in(dir.path(), &[huge, record("c1", now, true)]);
+
+        let text = std::fs::read_to_string(dir.path().join(HIT_LOG_REL_PATH)).unwrap();
+        assert_eq!(
+            text.lines().count(),
+            3,
+            "oversized line must be dropped while valid lines append"
+        );
+        for line in text.lines() {
+            assert!(
+                line.len() < MAX_RECORD_BYTES,
+                "every persisted line must stay under the atomic-append boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_groups_by_window_and_respects_cache_ttl() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".memd")).unwrap();
+        let now = now_ms();
+        record_hits_in(
+            dir.path(),
+            &[
+                record("c1", now, true),
+                record("c1", now, false),
+                record("c2", now, true),
+                record("c3", now - 30 * 86_400_000, true),
+            ],
+        );
+
+        let stats = aggregate_hits_in(dir.path(), 7, DEFAULT_SUMMARY_TTL_MS);
+        assert_eq!(stats["c1"].exposure_count, 2);
+        assert_eq!(stats["c1"].rendered_count, 1);
+        assert_eq!(stats["c2"].exposure_count, 1);
+        assert!(!stats.contains_key("c3"), "old record excluded by window");
+
+        // Fresh cache hides subsequent log appends until TTL expires.
+        record_hits_in(dir.path(), &[record("c1", now, true)]);
+        let cached = aggregate_hits_in(dir.path(), 7, DEFAULT_SUMMARY_TTL_MS);
+        assert_eq!(cached["c1"].exposure_count, 2, "fresh cache reused");
+
+        let rescanned = aggregate_hits_in(dir.path(), 7, 0);
+        assert_eq!(rescanned["c1"].exposure_count, 3, "expired cache rescanned");
+    }
+
+    #[test]
+    fn data_dir_log_writes_and_aggregates_directly() {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().join("memd_data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let now = now_ms();
-        record_hits_to_data_dir(&data_dir, &[record("c1", now, true)]);
+
+        record_hits_to_data_dir(
+            &data_dir,
+            &[record("c1", now, true), record("c1", now, false)],
+        );
         let log = data_dir.join(EXPOSURE_LOG_NAME);
         assert!(log.is_file(), "log must live directly under data_dir");
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap().lines().count(),
-            1,
-            "one line per record"
-        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+
+        let stats = aggregate_hits_at_data_dir(&data_dir, 7, 0);
+        assert_eq!(stats["c1"].exposure_count, 2);
+        assert_eq!(stats["c1"].rendered_count, 1);
     }
 
     #[test]
@@ -506,8 +470,6 @@ mod tests {
         let data_dir = dir.path().join("memd_data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let now = now_ms();
-        // A record from a different tenant that must not leak into a
-        // tenant-scoped report (the central log mixes tenants).
         let mut other_tenant = record_in("z", now, true, "p1");
         other_tenant.tenant_id = "other".to_string();
         record_hits_to_data_dir(
@@ -517,49 +479,23 @@ mod tests {
                 record_in("a", now, false, "p1"),
                 record_in("b", now, true, "p2"),
                 other_tenant,
-                // Outside the window for an explicit cutoff below.
                 record_in("c", now - 30 * 86_400_000, true, "p1"),
             ],
         );
 
-        // No tenant/project filter, recent cutoff: all in-window chunks.
         let all = serve_counts_since(&data_dir, now - 86_400_000, None, None);
         assert_eq!(all["a"].exposure_count, 2);
         assert_eq!(all["a"].rendered_count, 1);
         assert_eq!(all["b"].exposure_count, 1);
-        assert!(
-            all.contains_key("z"),
-            "other-tenant chunk present when unfiltered"
-        );
+        assert!(all.contains_key("z"));
         assert!(!all.contains_key("c"), "old record excluded by cutoff");
 
-        // Tenant filter keeps only tenant "t" chunks.
         let scoped = serve_counts_since(&data_dir, now - 86_400_000, Some("t"), None);
         assert!(scoped.contains_key("a") && scoped.contains_key("b"));
-        assert!(
-            !scoped.contains_key("z"),
-            "other-tenant chunk filtered out by tenant scope"
-        );
+        assert!(!scoped.contains_key("z"), "other-tenant chunk filtered out");
 
-        // Tenant + project filter keeps only p1's chunks within tenant "t".
         let p1 = serve_counts_since(&data_dir, now - 86_400_000, Some("t"), Some("p1"));
         assert!(p1.contains_key("a"));
         assert!(!p1.contains_key("b"), "p2 chunk filtered out");
-    }
-
-    #[test]
-    fn aggregate_at_data_dir_reads_central_log() {
-        let dir = tempdir().unwrap();
-        let data_dir = dir.path().join("memd_data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let now = now_ms();
-        record_hits_to_data_dir(
-            &data_dir,
-            &[record("c1", now, true), record("c1", now, false)],
-        );
-        // ttl=0 forces a fresh scan of the central log.
-        let stats = aggregate_hits_at_data_dir(&data_dir, 7, 0);
-        assert_eq!(stats["c1"].exposure_count, 2);
-        assert_eq!(stats["c1"].rendered_count, 1);
     }
 }

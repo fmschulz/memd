@@ -152,190 +152,15 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn write_single_record() {
+    fn wal_writer_lifecycle_parent_dirs_and_truncate_append() {
         let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("test.wal");
+        let nested_path = temp_dir.path().join("a/b/c/test.wal");
+        assert!(!nested_path.parent().unwrap().exists());
+        assert!(WalWriter::open(&nested_path).is_err());
 
-        let mut writer = WalWriter::create(&wal_path).unwrap();
-        writer
-            .append(&WalRecord::add(
-                "tenant_1".into(),
-                "chunk_1".into(),
-                1000,
-                b"hello".to_vec(),
-            ))
-            .unwrap();
-
-        assert!(wal_path.exists());
-        assert!(std::fs::metadata(&wal_path).unwrap().len() > 0);
-    }
-
-    #[test]
-    fn write_multiple_records() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("test.wal");
-
-        let mut writer = WalWriter::create(&wal_path).unwrap();
-
-        // Record file size after each write
-        let initial_size = 0;
-
-        writer
-            .append(&WalRecord::add(
-                "t1".into(),
-                "c1".into(),
-                1000,
-                b"data1".to_vec(),
-            ))
-            .unwrap();
-        let size_after_add = std::fs::metadata(&wal_path).unwrap().len();
-        assert!(size_after_add > initial_size);
-
-        writer.append_delete("t1", "c2", 2000).unwrap();
-        let size_after_delete = std::fs::metadata(&wal_path).unwrap().len();
-        assert!(size_after_delete > size_after_add);
-
-        writer.append_checkpoint("t1", 3000).unwrap();
-        let size_after_checkpoint = std::fs::metadata(&wal_path).unwrap().len();
-        assert!(size_after_checkpoint > size_after_delete);
-    }
-
-    #[test]
-    fn append_convenience_methods() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("test.wal");
-
-        let mut writer = WalWriter::create(&wal_path).unwrap();
-
-        // Test each convenience method
-        writer
-            .append(&WalRecord::add(
-                "tenant".into(),
-                "chunk_add".into(),
-                1000,
-                b"payload".to_vec(),
-            ))
-            .unwrap();
-        writer.append_delete("tenant", "chunk_del", 2000).unwrap();
-        writer.append_checkpoint("tenant", 3000).unwrap();
-
-        // Read back and verify
-        let contents = std::fs::read(&wal_path).unwrap();
-        let (record1, offset1) = WalRecord::decode_from_bytes(&contents).unwrap();
-        assert_eq!(record1.record_type, WalRecordType::Add);
-        assert_eq!(record1.chunk_id, "chunk_add");
-        assert_eq!(record1.payload, b"payload");
-
-        let (record2, offset2) = WalRecord::decode_from_bytes(&contents[offset1..]).unwrap();
-        assert_eq!(record2.record_type, WalRecordType::Delete);
-        assert_eq!(record2.chunk_id, "chunk_del");
-
-        let (record3, _) = WalRecord::decode_from_bytes(&contents[offset1 + offset2..]).unwrap();
-        assert_eq!(record3.record_type, WalRecordType::Checkpoint);
-    }
-
-    #[test]
-    fn append_batch_writes_all_records() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("batch.wal");
-        let mut writer = WalWriter::create(&wal_path).unwrap();
-
-        let batch = vec![
-            WalRecord::add("tenant".into(), "c1".into(), 1000, b"a".to_vec()),
-            WalRecord::delete("tenant".into(), "c2".into(), 1001),
-            WalRecord::checkpoint("tenant".into(), 1002),
-        ];
-        writer.append_batch(&batch).unwrap();
-
-        let (records, _) = super::super::reader::WalReader::open(&wal_path)
-            .unwrap()
-            .read_all_records()
-            .unwrap();
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].record_type, WalRecordType::Add);
-        assert_eq!(records[1].record_type, WalRecordType::Delete);
-        assert_eq!(records[2].record_type, WalRecordType::Checkpoint);
-    }
-
-    #[test]
-    fn append_add_batch_writes_all_add_records() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("batch_add.wal");
-        let mut writer = WalWriter::create(&wal_path).unwrap();
-
-        writer
-            .append_add_batch(
-                "tenant",
-                &[
-                    ("c1".to_string(), 1000, b"payload1".to_vec()),
-                    ("c2".to_string(), 1001, b"payload2".to_vec()),
-                ],
-            )
-            .unwrap();
-
-        let (records, _) = super::super::reader::WalReader::open(&wal_path)
-            .unwrap()
-            .read_all_records()
-            .unwrap();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].record_type, WalRecordType::Add);
-        assert_eq!(records[0].chunk_id, "c1");
-        assert_eq!(records[1].record_type, WalRecordType::Add);
-        assert_eq!(records[1].chunk_id, "c2");
-    }
-
-    #[test]
-    fn task_artifact_record_round_trips() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("task_artifact.wal");
-        let mut writer = WalWriter::create(&wal_path).unwrap();
-
-        writer
-            .append(&WalRecord::task_artifact(
-                "tenant".into(),
-                "artifact-1".into(),
-                1002,
-                b"payload".to_vec(),
-            ))
-            .unwrap();
-
-        let (records, _) = super::super::reader::WalReader::open(&wal_path)
-            .unwrap()
-            .read_all_records()
-            .unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].record_type, WalRecordType::TaskArtifact);
-        assert_eq!(records[0].chunk_id, "artifact-1");
-    }
-
-    #[test]
-    fn open_or_create_new() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("new.wal");
-
-        assert!(!wal_path.exists());
-
-        let mut writer = WalWriter::open_or_create(&wal_path).unwrap();
-        writer
-            .append(&WalRecord::add(
-                "t1".into(),
-                "c1".into(),
-                1000,
-                b"test".to_vec(),
-            ))
-            .unwrap();
-
-        assert!(wal_path.exists());
-    }
-
-    #[test]
-    fn open_or_create_existing() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("existing.wal");
-
-        // Create initial WAL with one record
         {
-            let mut writer = WalWriter::create(&wal_path).unwrap();
+            let mut writer = WalWriter::create(&nested_path).unwrap();
+            assert!(WalWriter::create(&nested_path).is_err());
             writer
                 .append(&WalRecord::add(
                     "t1".into(),
@@ -344,171 +169,102 @@ mod tests {
                     b"first".to_vec(),
                 ))
                 .unwrap();
+            // Immediately readable without explicit flush (sync_all called).
+            let contents = std::fs::read(&nested_path).unwrap();
+            let (rec, _) = WalRecord::decode_from_bytes(&contents).unwrap();
+            assert_eq!(rec.payload, b"first");
         }
 
-        let size_before = std::fs::metadata(&wal_path).unwrap().len();
+        // open_or_create appends to existing and also creates missing parent dirs.
+        let nested_new = temp_dir.path().join("x/y/z/new.wal");
+        let _ = WalWriter::open_or_create(&nested_new).unwrap();
+        assert!(nested_new.exists());
 
-        // Open existing and append
-        {
-            let mut writer = WalWriter::open_or_create(&wal_path).unwrap();
-            writer
-                .append(&WalRecord::add(
-                    "t1".into(),
-                    "c2".into(),
-                    2000,
-                    b"second".to_vec(),
-                ))
-                .unwrap();
-        }
-
-        let size_after = std::fs::metadata(&wal_path).unwrap().len();
-        assert!(size_after > size_before);
-
-        // Verify both records are present
-        let contents = std::fs::read(&wal_path).unwrap();
-        let (record1, offset1) = WalRecord::decode_from_bytes(&contents).unwrap();
-        assert_eq!(record1.chunk_id, "c1");
-
-        let (record2, _) = WalRecord::decode_from_bytes(&contents[offset1..]).unwrap();
-        assert_eq!(record2.chunk_id, "c2");
-    }
-
-    #[test]
-    fn create_fails_if_exists() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("exists.wal");
-
-        // Create the file
-        WalWriter::create(&wal_path).unwrap();
-
-        // Creating again should fail
-        let result = WalWriter::create(&wal_path);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn open_fails_if_not_exists() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("nonexistent.wal");
-
-        let result = WalWriter::open(&wal_path);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn truncate_clears_file() {
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("truncate.wal");
-
-        let mut writer = WalWriter::create(&wal_path).unwrap();
-        writer
-            .append(&WalRecord::add(
-                "t1".into(),
-                "c1".into(),
-                1000,
-                b"data".to_vec(),
-            ))
-            .unwrap();
+        let mut writer = WalWriter::open_or_create(&nested_path).unwrap();
         writer
             .append(&WalRecord::add(
                 "t1".into(),
                 "c2".into(),
                 2000,
-                b"more data".to_vec(),
+                b"second".to_vec(),
             ))
             .unwrap();
-
-        let size_before = std::fs::metadata(&wal_path).unwrap().len();
-        assert!(size_before > 0);
-
-        writer.truncate().unwrap();
-
-        let size_after = std::fs::metadata(&wal_path).unwrap().len();
-        assert_eq!(size_after, 0);
-    }
-
-    #[test]
-    fn truncate_then_append_remains_readable() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("truncate-append.wal");
-        let mut writer = WalWriter::create(&path).unwrap();
-        writer
-            .append(&WalRecord::add(
-                "t1".into(),
-                "old".into(),
-                1,
-                b"old".to_vec(),
-            ))
+        let (records, _) = super::super::reader::WalReader::open(&nested_path)
+            .unwrap()
+            .read_all_records()
             .unwrap();
+        assert_eq!(records.len(), 2);
+
+        // Truncate clears file and subsequent append leaves no zero-filled hole.
         writer.truncate().unwrap();
+        assert_eq!(std::fs::metadata(&nested_path).unwrap().len(), 0);
         writer
             .append(&WalRecord::add(
                 "t1".into(),
                 "new".into(),
-                2,
+                3000,
                 b"new".to_vec(),
             ))
             .unwrap();
-        let reader = crate::store::wal::WalReader::open(&path).unwrap();
-        let (records, valid_bytes) = reader.read_all_records().unwrap();
-        assert_eq!(
-            valid_bytes,
-            reader.len(),
-            "append after truncate left a zero-filled hole"
-        );
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].chunk_id, "new");
+        let reader = super::super::reader::WalReader::open(&nested_path).unwrap();
+        let (after, valid_bytes) = reader.read_all_records().unwrap();
+        assert_eq!(valid_bytes, reader.len());
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].chunk_id, "new");
     }
 
     #[test]
-    fn creates_parent_directories() {
+    fn wal_writer_append_convenience_batch_and_task_artifact() {
         let temp_dir = TempDir::new().unwrap();
-        let nested_path = temp_dir
-            .path()
-            .join("a")
-            .join("b")
-            .join("c")
-            .join("test.wal");
-
-        assert!(!nested_path.parent().unwrap().exists());
-
-        let writer = WalWriter::create(&nested_path).unwrap();
-        assert!(nested_path.exists());
-        drop(writer);
-
-        // Same for open_or_create
-        let nested_path2 = temp_dir
-            .path()
-            .join("x")
-            .join("y")
-            .join("z")
-            .join("test.wal");
-        let writer = WalWriter::open_or_create(&nested_path2).unwrap();
-        assert!(nested_path2.exists());
-        drop(writer);
-    }
-
-    #[test]
-    fn sync_all_is_called() {
-        // This test verifies the file is synced by checking we can read
-        // the data immediately after write without explicit flush
-        let temp_dir = TempDir::new().unwrap();
-        let wal_path = temp_dir.path().join("sync.wal");
-
+        let wal_path = temp_dir.path().join("ops.wal");
         let mut writer = WalWriter::create(&wal_path).unwrap();
+
         writer
             .append(&WalRecord::add(
-                "t1".into(),
-                "c1".into(),
+                "tenant".into(),
+                "c_add".into(),
                 1000,
-                b"important".to_vec(),
+                b"p".to_vec(),
             ))
             .unwrap();
+        writer.append_delete("tenant", "c_del", 1001).unwrap();
+        writer.append_checkpoint("tenant", 1002).unwrap();
+        writer
+            .append(&WalRecord::task_artifact(
+                "tenant".into(),
+                "artifact-1".into(),
+                1003,
+                b"art".to_vec(),
+            ))
+            .unwrap();
+        writer
+            .append_batch(&[
+                WalRecord::add("tenant".into(), "b1".into(), 1004, b"a".to_vec()),
+                WalRecord::delete("tenant".into(), "b2".into(), 1005),
+                WalRecord::checkpoint("tenant".into(), 1006),
+            ])
+            .unwrap();
+        writer
+            .append_add_batch(
+                "tenant",
+                &[
+                    ("ba1".to_string(), 1007, b"p1".to_vec()),
+                    ("ba2".to_string(), 1008, b"p2".to_vec()),
+                ],
+            )
+            .unwrap();
 
-        // Read from a different handle immediately - should see the data
-        // because sync_all was called
-        let contents = std::fs::read(&wal_path).unwrap();
-        let (record, _) = WalRecord::decode_from_bytes(&contents).unwrap();
-        assert_eq!(record.payload, b"important");
+        let (records, _) = super::super::reader::WalReader::open(&wal_path)
+            .unwrap()
+            .read_all_records()
+            .unwrap();
+        assert_eq!(records.len(), 9);
+        assert_eq!(records[0].record_type, WalRecordType::Add);
+        assert_eq!(records[1].record_type, WalRecordType::Delete);
+        assert_eq!(records[2].record_type, WalRecordType::Checkpoint);
+        assert_eq!(records[3].record_type, WalRecordType::TaskArtifact);
+        assert_eq!(records[3].chunk_id, "artifact-1");
+        assert_eq!(records[7].chunk_id, "ba1");
+        assert_eq!(records[8].chunk_id, "ba2");
     }
 }

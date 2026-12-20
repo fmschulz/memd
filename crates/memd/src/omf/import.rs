@@ -551,101 +551,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn is_trusted_requires_source_app_memd() {
+    fn trust_and_ext_version_checks() {
         let mut doc = OmfDocument {
             omf: "1.0".into(),
             exported_at: "x".into(),
             source: Some(super::super::OmfSource {
                 app: "nanomem".into(),
             }),
-            memories: vec![],
+            memories: vec![OmfItem {
+                content: "x".into(),
+                ..Default::default()
+            }],
         };
         assert!(!is_trusted(&doc));
+
         doc.source = Some(super::super::OmfSource {
             app: MEMD_SOURCE_APP.into(),
         });
+        assert_eq!(doc.source.as_ref().unwrap().app, MEMD_SOURCE_APP);
         assert!(is_trusted(&doc));
+
         doc.source = None;
         assert!(!is_trusted(&doc));
-    }
 
-    #[test]
-    fn ext_version_supported_matches_exact_u64() {
         assert!(ext_version_supported(&json!({"memd": {"v": 1}})));
-        assert!(!ext_version_supported(&json!({"memd": {"v": 2}})));
-        assert!(!ext_version_supported(&json!({"memd": {}})));
-        assert!(!ext_version_supported(&json!({})));
+        for unsupported in [json!({"memd": {"v": 2}}), json!({"memd": {}}), json!({})] {
+            assert!(!ext_version_supported(&unsupported), "{unsupported}");
+        }
     }
 
     #[test]
-    fn extract_lifecycle_strict_parses_known_fields() {
-        let ext = json!({
-            "memd": {
-                "lifecycle": {
-                    "status": "superseded",
-                    "tier": "working",
-                    "expires_at_ms": 123i64,
-                    "review_after_ms": 456i64,
-                    "lifecycle_updated_at_ms": 789i64,
-                }
-            }
-        });
-        let delta = extract_lifecycle_strict(&ext).unwrap();
-        assert_eq!(delta.status, Some(ChunkStatus::Superseded));
-        assert_eq!(delta.tier, Some(MemoryTier::Working));
-        assert_eq!(delta.expires_at_ms, Some(Some(123)));
-        assert_eq!(delta.review_after_ms, Some(Some(456)));
-        assert_eq!(delta.lifecycle_updated_at_ms, Some(789));
-    }
-
-    #[test]
-    fn extract_lifecycle_strict_fails_closed_on_malformed_fields() {
-        // Non-string status → error, not silent fallback.
-        let bad_status = json!({"memd": {"lifecycle": {"status": 42}}});
-        assert!(matches!(
-            extract_lifecycle_strict(&bad_status),
-            Err(MemdError::ValidationError(_))
-        ));
-
-        // Candidate is a valid local status but cannot be imported without
-        // its run journal and lineage transaction.
-        let unjournaled_candidate = json!({"memd": {"lifecycle": {"status": "candidate"}}});
-        assert!(matches!(
-            extract_lifecycle_strict(&unjournaled_candidate),
-            Err(MemdError::ValidationError(_))
-        ));
-
-        // Unknown tier value → error from MemoryTier::FromStr.
-        let bad_tier = json!({"memd": {"lifecycle": {"tier": "galaxy_brain"}}});
-        assert!(matches!(
-            extract_lifecycle_strict(&bad_tier),
-            Err(MemdError::ValidationError(_))
-        ));
-
-        // Non-integer ms → error.
-        let bad_ms = json!({"memd": {"lifecycle": {"expires_at_ms": "tomorrow"}}});
-        assert!(matches!(
-            extract_lifecycle_strict(&bad_ms),
-            Err(MemdError::ValidationError(_))
-        ));
-
-        // Lifecycle as a non-object → error (e.g. array).
-        let bad_shape = json!({"memd": {"lifecycle": []}});
-        assert!(matches!(
-            extract_lifecycle_strict(&bad_shape),
-            Err(MemdError::ValidationError(_))
-        ));
-    }
-
-    #[test]
-    fn extract_lifecycle_strict_missing_block_returns_default() {
-        let no_lifecycle = json!({"memd": {"v": 1}});
-        let delta = extract_lifecycle_strict(&no_lifecycle).unwrap();
-        assert!(delta.is_empty());
-    }
-
-    #[test]
-    fn extract_project_id_and_chunk_type_and_mode_roundtrip() {
+    fn extract_metadata_fields_roundtrip() {
         let ext = json!({
             "memd": {
                 "project_id": "p1",
@@ -661,63 +597,83 @@ mod tests {
         );
     }
 
-    /// Guard: `OmfItem` must use an untagged `OmfSource` so this
-    /// import-side parser can look through `doc.source.app` without a
-    /// fragile JSON-path hop. Belt-and-braces for the F5/MCP layer.
     #[test]
-    fn omf_document_source_app_is_directly_accessible() {
-        let doc = OmfDocument {
-            omf: "1.0".into(),
-            exported_at: "x".into(),
-            source: Some(super::super::OmfSource {
-                app: MEMD_SOURCE_APP.into(),
-            }),
-            memories: vec![OmfItem {
-                content: "x".into(),
-                ..Default::default()
-            }],
-        };
-        assert_eq!(doc.source.as_ref().unwrap().app, MEMD_SOURCE_APP);
+    fn extract_lifecycle_strict_parses_defaults_and_fails_closed() {
+        let valid = json!({
+            "memd": {
+                "lifecycle": {
+                    "status": "superseded",
+                    "tier": "working",
+                    "expires_at_ms": 123i64,
+                    "review_after_ms": 456i64,
+                    "lifecycle_updated_at_ms": 789i64,
+                }
+            }
+        });
+        let delta = extract_lifecycle_strict(&valid).unwrap();
+        assert_eq!(delta.status, Some(ChunkStatus::Superseded));
+        assert_eq!(delta.tier, Some(MemoryTier::Working));
+        assert_eq!(delta.expires_at_ms, Some(Some(123)));
+        assert_eq!(delta.review_after_ms, Some(Some(456)));
+        assert_eq!(delta.lifecycle_updated_at_ms, Some(789));
+
+        assert!(extract_lifecycle_strict(&json!({"memd": {"v": 1}}))
+            .unwrap()
+            .is_empty());
+
+        for bad in [
+            json!({"memd": {"lifecycle": {"status": 42}}}),
+            json!({"memd": {"lifecycle": {"status": "candidate"}}}),
+            json!({"memd": {"lifecycle": {"tier": "galaxy_brain"}}}),
+            json!({"memd": {"lifecycle": {"expires_at_ms": "tomorrow"}}}),
+            json!({"memd": {"lifecycle": []}}),
+        ] {
+            assert!(
+                matches!(
+                    extract_lifecycle_strict(&bad),
+                    Err(MemdError::ValidationError(_))
+                ),
+                "expected ValidationError for {bad}"
+            );
+        }
     }
 
-    // Item 5 helpers — source-side chunk_id + supersession-ref parsing.
-
     #[test]
-    fn extract_source_chunk_id_accepts_valid_uuid() {
+    fn extract_source_chunk_id_valid_missing_and_fail_closed() {
         let id = ChunkId::new();
-        let ext = json!({ "memd": { "chunk_id": id.to_string() } });
-        assert_eq!(extract_source_chunk_id(&ext).unwrap(), Some(id));
-    }
-
-    #[test]
-    fn extract_source_chunk_id_missing_returns_none() {
-        assert_eq!(extract_source_chunk_id(&json!({})).unwrap(), None);
         assert_eq!(
-            extract_source_chunk_id(&json!({"memd": {"v": 1}})).unwrap(),
-            None
+            extract_source_chunk_id(&json!({ "memd": { "chunk_id": id.to_string() } })).unwrap(),
+            Some(id)
         );
-        assert_eq!(
-            extract_source_chunk_id(&json!({"memd": {"chunk_id": null}})).unwrap(),
-            None
-        );
+
+        for missing in [
+            json!({}),
+            json!({"memd": {"v": 1}}),
+            json!({"memd": {"chunk_id": null}}),
+        ] {
+            assert_eq!(
+                extract_source_chunk_id(&missing).unwrap(),
+                None,
+                "{missing}"
+            );
+        }
+
+        for bad in [
+            json!({"memd": {"chunk_id": 42}}),
+            json!({"memd": {"chunk_id": "not-a-uuid"}}),
+        ] {
+            assert!(
+                matches!(
+                    extract_source_chunk_id(&bad),
+                    Err(MemdError::ValidationError(_))
+                ),
+                "expected ValidationError for {bad}"
+            );
+        }
     }
 
     #[test]
-    fn extract_source_chunk_id_fails_closed_on_bad_input() {
-        let bad_type = json!({"memd": {"chunk_id": 42}});
-        assert!(matches!(
-            extract_source_chunk_id(&bad_type),
-            Err(MemdError::ValidationError(_))
-        ));
-        let bad_uuid = json!({"memd": {"chunk_id": "not-a-uuid"}});
-        assert!(matches!(
-            extract_source_chunk_id(&bad_uuid),
-            Err(MemdError::ValidationError(_))
-        ));
-    }
-
-    #[test]
-    fn extract_supersession_ref_reads_both_fields() {
+    fn extract_supersession_ref_valid_missing_and_fail_closed() {
         let old = ChunkId::new();
         let new = ChunkId::new();
         let ext = json!({
@@ -736,40 +692,30 @@ mod tests {
             extract_supersession_ref(&ext, "superseded_by").unwrap(),
             Some(new)
         );
-    }
 
-    #[test]
-    fn extract_supersession_ref_missing_lifecycle_returns_none() {
-        assert_eq!(
-            extract_supersession_ref(&json!({"memd": {"v": 1}}), "supersedes").unwrap(),
-            None
-        );
-        let null_field = json!({"memd": {"lifecycle": {"supersedes": null}}});
-        assert_eq!(
-            extract_supersession_ref(&null_field, "supersedes").unwrap(),
-            None
-        );
-    }
+        for missing in [
+            json!({"memd": {"v": 1}}),
+            json!({"memd": {"lifecycle": {"supersedes": null}}}),
+        ] {
+            assert_eq!(
+                extract_supersession_ref(&missing, "supersedes").unwrap(),
+                None,
+                "{missing}"
+            );
+        }
 
-    #[test]
-    fn extract_supersession_ref_fails_closed_on_bad_shape() {
-        // lifecycle present but not an object.
-        let bad = json!({"memd": {"lifecycle": []}});
-        assert!(matches!(
-            extract_supersession_ref(&bad, "supersedes"),
-            Err(MemdError::ValidationError(_))
-        ));
-        // field present but not a string.
-        let bad = json!({"memd": {"lifecycle": {"supersedes": 7}}});
-        assert!(matches!(
-            extract_supersession_ref(&bad, "supersedes"),
-            Err(MemdError::ValidationError(_))
-        ));
-        // field present and string but not a valid UUID.
-        let bad = json!({"memd": {"lifecycle": {"supersedes": "not-a-uuid"}}});
-        assert!(matches!(
-            extract_supersession_ref(&bad, "supersedes"),
-            Err(MemdError::ValidationError(_))
-        ));
+        for bad in [
+            json!({"memd": {"lifecycle": []}}),
+            json!({"memd": {"lifecycle": {"supersedes": 7}}}),
+            json!({"memd": {"lifecycle": {"supersedes": "not-a-uuid"}}}),
+        ] {
+            assert!(
+                matches!(
+                    extract_supersession_ref(&bad, "supersedes"),
+                    Err(MemdError::ValidationError(_))
+                ),
+                "expected ValidationError for {bad}"
+            );
+        }
     }
 }

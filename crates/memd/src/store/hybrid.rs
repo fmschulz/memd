@@ -607,433 +607,208 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_hybrid_search_basic() {
-        let searcher = make_test_hybrid_searcher(true);
-        let tenant = make_tenant();
-        let chunk_id = ChunkId::new();
+    async fn hybrid_index_search_delete_timing_sparse_toggle_and_isolation() {
+        let defaults = HybridConfig::default();
+        assert_eq!(defaults.dense_k, 100);
+        assert_eq!(defaults.sparse_k, 100);
+        assert!(defaults.enable_sparse);
 
-        // Index a chunk
-        searcher
-            .index_batch(
-                &tenant,
-                &[(
-                    chunk_id.clone(),
-                    "The getUserById function returns user data".to_string(),
-                )],
-            )
-            .await
-            .unwrap();
-
-        // Search should find it
-        let results = searcher
-            .search(&tenant, "getUserById", 10, None)
-            .await
-            .unwrap();
-
-        // Should have results (at least from sparse)
-        assert!(!results.is_empty());
-        assert_eq!(results[0].chunk_id, chunk_id);
-    }
-
-    #[tokio::test]
-    async fn test_index_batch_and_search() {
-        let searcher = make_test_hybrid_searcher(true);
-        let tenant = make_tenant();
-        let chunk_a = ChunkId::new();
-        let chunk_b = ChunkId::new();
-        let chunks = vec![
-            (
-                chunk_a.clone(),
-                "The alpha parser handles config and json".to_string(),
-            ),
-            (
-                chunk_b.clone(),
-                "The beta formatter emits markdown output".to_string(),
-            ),
-        ];
-
-        searcher.index_batch(&tenant, &chunks).await.unwrap();
-
-        let alpha = searcher
-            .search(&tenant, "alpha parser", 10, None)
-            .await
-            .unwrap();
-        assert!(!alpha.is_empty());
-        assert_eq!(alpha[0].chunk_id, chunk_a);
-
-        let beta = searcher
-            .search(&tenant, "beta formatter", 10, None)
-            .await
-            .unwrap();
-        assert!(!beta.is_empty());
-        assert_eq!(beta[0].chunk_id, chunk_b);
-    }
-
-    #[tokio::test]
-    async fn test_keyword_match_improvement() {
-        let searcher = make_test_hybrid_searcher(true);
-        let tenant = make_tenant();
-        let chunk_id = ChunkId::new();
-
-        // Add chunk with unique identifier
-        searcher
-            .index_batch(
-                &tenant,
-                &[(
-                    chunk_id.clone(),
-                    "The XyzSpecialFunctionName handles edge cases in processing".to_string(),
-                )],
-            )
-            .await
-            .unwrap();
-
-        // Search for the unique identifier
-        let results = searcher
-            .search(&tenant, "XyzSpecialFunctionName", 10, None)
-            .await
-            .unwrap();
-
-        // Hybrid should find it via sparse (keyword) search
-        assert!(
-            !results.is_empty(),
-            "Should find unique identifier via sparse search"
-        );
-        assert_eq!(results[0].chunk_id, chunk_id);
-    }
-
-    #[tokio::test]
-    async fn test_index_and_delete() {
-        let searcher = make_test_hybrid_searcher(true);
-        let tenant = make_tenant();
-        let chunk_id = ChunkId::new();
-
-        // Index a chunk
-        searcher
-            .index_batch(
-                &tenant,
-                &[(chunk_id.clone(), "deletable content here".to_string())],
-            )
-            .await
-            .unwrap();
-
-        // Verify searchable
-        let results = searcher
-            .search(&tenant, "deletable", 10, None)
-            .await
-            .unwrap();
-        assert!(!results.is_empty(), "Should be searchable after indexing");
-
-        // Delete from sparse
-        searcher.delete_chunk(&tenant, &chunk_id).unwrap();
-
-        // Should not be findable in sparse anymore
-        // (dense may still have it until full deletion support is added)
-        if let Some(ref sparse) = searcher.sparse {
-            let sparse_results = sparse.search(&tenant, "deletable", 10).unwrap();
-            assert!(
-                sparse_results.is_empty(),
-                "Should not be in sparse after delete"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_timing_breakdown() {
-        let searcher = make_test_hybrid_searcher(true);
-        let tenant = make_tenant();
-
-        // Search with timing
-        let (results, timing) = searcher
-            .search_with_timing(&tenant, "test query", 10, None)
-            .await
-            .unwrap();
-
-        // All timing components should be populated (even if zero)
-        assert!(timing.total_time >= timing.dense_time);
-        assert!(results.len() <= 10);
-    }
-
-    #[tokio::test]
-    async fn test_sparse_disabled() {
-        let searcher = make_test_hybrid_searcher(false);
-        let tenant = make_tenant();
-        let chunk_id = ChunkId::new();
-
-        // Index
-        searcher
-            .index_batch(&tenant, &[(chunk_id.clone(), "some content".to_string())])
-            .await
-            .unwrap();
-
-        // Search should work (dense only)
-        let results = searcher.search(&tenant, "content", 10, None).await.unwrap();
-
-        // Verify sparse is disabled
-        assert!(!searcher.sparse_enabled());
-
-        // Should still get results from dense
-        // (MockEmbedder produces deterministic embeddings)
-        assert!(results.is_empty() || results[0].sparse_rank.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_rerank_with_metadata() {
-        let searcher = make_test_hybrid_searcher(true);
-        let chunk_id1 = ChunkId::new();
-        let chunk_id2 = ChunkId::new();
-
-        let results = vec![
-            HybridSearchResult {
-                chunk_id: chunk_id1.clone(),
-                final_score: 0.5,
-                dense_rank: Some(1),
-                sparse_rank: Some(2),
-            },
-            HybridSearchResult {
-                chunk_id: chunk_id2.clone(),
-                final_score: 0.4,
-                dense_rank: Some(2),
-                sparse_rank: Some(1),
-            },
-        ];
-
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        // chunk2 is newer and in current project
-        let chunks_meta = vec![
-            ChunkMetaForRerank {
-                chunk_id: chunk_id1.clone(),
-                rrf_score: 0.5,
-                timestamp_created: now_ms - 7 * 24 * 60 * 60 * 1000, // 7 days old
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: None,
-            },
-            ChunkMetaForRerank {
-                chunk_id: chunk_id2.clone(),
-                rrf_score: 0.4,
-                timestamp_created: now_ms, // just created
-                project_id: Some("current_project".to_string()),
-                chunk_type: ChunkType::Code,
-                text: None,
-            },
-        ];
-
-        let context = Some(SearchContext {
-            current_project: Some("current_project".to_string()),
-            preferred_types: vec![ChunkType::Code],
-            ranking_time_ms: None,
-        });
-
-        let reranked = searcher.rerank_with_metadata_for_query("", results, chunks_meta, context);
-
-        // chunk2 should be boosted due to recency, project match, and type preference
-        assert_eq!(reranked.len(), 2);
-        // The reranker may reorder based on bonuses
-    }
-
-    #[tokio::test]
-    async fn test_rerank_with_metadata_cross_encoder_prefers_query_match() {
-        let embedder = Arc::new(MockEmbedder::new());
-        let dense_config = DenseSearchConfig {
-            persist: false,
-            ..Default::default()
-        };
-        let dense = Arc::new(DenseSearcher::with_embedder(embedder, dense_config));
-        let config = HybridConfig {
-            enable_sparse: false,
-            reranker: RerankerConfig {
-                mode: RerankerMode::CrossEncoder,
-                rrf_weight: 0.2,
-                recency_weight: 0.0,
-                recency_half_life_days: 7.0,
-                project_weight: 0.0,
-                type_weight: 0.0,
-                query_text_weight: 0.0,
-                cross_encoder_weight: 1.0,
-            },
-            ..Default::default()
-        };
-        let searcher = HybridSearcher::new(dense, None, config);
-
-        let chunk_id1 = ChunkId::new();
-        let chunk_id2 = ChunkId::new();
-        let results = vec![
-            HybridSearchResult {
-                chunk_id: chunk_id1.clone(),
-                final_score: 0.5,
-                dense_rank: Some(1),
-                sparse_rank: None,
-            },
-            HybridSearchResult {
-                chunk_id: chunk_id2.clone(),
-                final_score: 0.5,
-                dense_rank: Some(2),
-                sparse_rank: None,
-            },
-        ];
-        let chunks_meta = vec![
-            ChunkMetaForRerank {
-                chunk_id: chunk_id1.clone(),
-                rrf_score: 0.5,
-                timestamp_created: 0,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: Some("hybrid retrieval with query-aware ranking".to_string()),
-            },
-            ChunkMetaForRerank {
-                chunk_id: chunk_id2.clone(),
-                rrf_score: 0.5,
-                timestamp_created: 0,
-                project_id: None,
-                chunk_type: ChunkType::Doc,
-                text: Some("totally unrelated text".to_string()),
-            },
-        ];
-
-        let reranked = searcher.rerank_with_metadata_for_query(
-            "query aware retrieval",
-            results,
-            chunks_meta,
-            None,
-        );
-
-        assert_eq!(reranked.len(), 2);
-        #[cfg(feature = "cross-encoder-reranker")]
-        assert_eq!(reranked[0].chunk_id, chunk_id1);
-        #[cfg(not(feature = "cross-encoder-reranker"))]
-        assert_eq!(searcher.reranker_mode(), RerankerMode::Feature);
-    }
-
-    #[tokio::test]
-    async fn test_multiple_chunks_fusion() {
-        let searcher = make_test_hybrid_searcher(true);
-        let tenant = make_tenant();
-
-        // Add multiple chunks with different content
-        let chunk_id1 = ChunkId::new();
-        let chunk_id2 = ChunkId::new();
-        let chunk_id3 = ChunkId::new();
-
-        searcher
-            .index_batch(
-                &tenant,
-                &[(
-                    chunk_id1.clone(),
-                    "The parseConfig function reads configuration files".to_string(),
-                )],
-            )
-            .await
-            .unwrap();
-        searcher
-            .index_batch(
-                &tenant,
-                &[(
-                    chunk_id2.clone(),
-                    "Configuration parsing is handled by parseConfig".to_string(),
-                )],
-            )
-            .await
-            .unwrap();
-        searcher
-            .index_batch(
-                &tenant,
-                &[(
-                    chunk_id3.clone(),
-                    "This module handles user authentication".to_string(),
-                )],
-            )
-            .await
-            .unwrap();
-
-        // Search for parseConfig - should find chunks 1 and 2
-        let results = searcher
-            .search(&tenant, "parseConfig", 10, None)
-            .await
-            .unwrap();
-
-        // Should find the relevant chunks
-        assert!(
-            !results.is_empty(),
-            "Should find chunks matching parseConfig"
-        );
-
-        // Results should include chunks with parseConfig
-        let result_ids: Vec<ChunkId> = results.iter().map(|r| r.chunk_id.clone()).collect();
-        assert!(
-            result_ids.contains(&chunk_id1) || result_ids.contains(&chunk_id2),
-            "Should include parseConfig chunks"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_tenant_isolation() {
         let searcher = make_test_hybrid_searcher(true);
         let tenant_a = TenantId::new("tenant_a").unwrap();
         let tenant_b = TenantId::new("tenant_b").unwrap();
-        let chunk_id = ChunkId::new();
+        let id_alpha = ChunkId::new();
+        let id_beta = ChunkId::new();
+        let id_secret = ChunkId::new();
 
-        // Index chunk for tenant_a
         searcher
             .index_batch(
                 &tenant_a,
-                &[(
-                    chunk_id.clone(),
-                    "secret data for tenant A only".to_string(),
-                )],
+                &[
+                    (
+                        id_alpha.clone(),
+                        "The XyzSpecialFunctionName parseConfig reads configuration files"
+                            .to_string(),
+                    ),
+                    (
+                        id_beta.clone(),
+                        "The beta formatter emits markdown output".to_string(),
+                    ),
+                    (
+                        id_secret.clone(),
+                        "deletable secret data for tenant A only".to_string(),
+                    ),
+                ],
             )
             .await
             .unwrap();
 
-        // Tenant A should find it
-        let results_a = searcher
-            .search(&tenant_a, "secret", 10, None)
+        assert_eq!(
+            searcher
+                .search(&tenant_a, "XyzSpecialFunctionName", 10, None)
+                .await
+                .unwrap()[0]
+                .chunk_id,
+            id_alpha
+        );
+        assert_eq!(
+            searcher
+                .search(&tenant_a, "beta formatter", 10, None)
+                .await
+                .unwrap()[0]
+                .chunk_id,
+            id_beta
+        );
+
+        let (timed, timing) = searcher
+            .search_with_timing(&tenant_a, "parseConfig", 10, None)
             .await
             .unwrap();
-        assert!(!results_a.is_empty(), "Tenant A should find their data");
+        assert!(timing.total_time >= timing.dense_time && !timed.is_empty());
 
-        // Tenant B should not find it
-        let results_b = searcher
+        // Empty query must not panic; tenant_b must not see tenant_a sparse hits.
+        let _ = searcher.search(&tenant_a, "", 10, None).await;
+        let b_hits = searcher
             .search(&tenant_b, "secret", 10, None)
             .await
             .unwrap();
-        // Sparse index enforces tenant isolation
-        let sparse_found_b = results_b.iter().any(|r| r.sparse_rank.is_some());
-        assert!(
-            !sparse_found_b,
-            "Tenant B should not find tenant A's data in sparse"
-        );
-    }
+        assert!(!b_hits.iter().any(|r| r.sparse_rank.is_some()));
 
-    #[tokio::test]
-    async fn test_empty_query() {
-        let searcher = make_test_hybrid_searcher(true);
-        let tenant = make_tenant();
-        let chunk_id = ChunkId::new();
+        // Delete removes chunk from sparse index.
+        searcher.delete_chunk(&tenant_a, &id_secret).unwrap();
+        if let Some(ref sparse) = searcher.sparse {
+            assert!(sparse
+                .search(&tenant_a, "deletable", 10)
+                .unwrap()
+                .is_empty());
+        }
 
-        searcher
-            .index_batch(
-                &tenant,
-                &[(chunk_id.clone(), "some content here".to_string())],
-            )
+        // Sparse-disabled searcher runs dense-only.
+        let dense_only = make_test_hybrid_searcher(false);
+        let cid = ChunkId::new();
+        dense_only
+            .index_batch(&make_tenant(), &[(cid, "some content".to_string())])
             .await
             .unwrap();
-
-        // Empty query should not crash
-        let results = searcher.search(&tenant, "", 10, None).await;
-        // May return error or empty results depending on sparse index behavior
-        assert!(results.is_ok() || results.is_err());
+        assert!(!dense_only.sparse_enabled());
+        let dense_hits = dense_only
+            .search(&make_tenant(), "content", 10, None)
+            .await
+            .unwrap();
+        assert!(dense_hits.is_empty() || dense_hits[0].sparse_rank.is_none());
     }
 
     #[tokio::test]
-    async fn test_config_defaults() {
-        let config = HybridConfig::default();
+    async fn hybrid_rerank_feature_and_cross_encoder() {
+        let searcher = make_test_hybrid_searcher(true);
+        let c1 = ChunkId::new();
+        let c2 = ChunkId::new();
+        let now_ms = 1_700_000_000_000i64;
+        let reranked = searcher.rerank_with_metadata_for_query(
+            "",
+            vec![
+                HybridSearchResult {
+                    chunk_id: c1.clone(),
+                    final_score: 0.5,
+                    dense_rank: Some(1),
+                    sparse_rank: Some(2),
+                },
+                HybridSearchResult {
+                    chunk_id: c2.clone(),
+                    final_score: 0.4,
+                    dense_rank: Some(2),
+                    sparse_rank: Some(1),
+                },
+            ],
+            vec![
+                ChunkMetaForRerank {
+                    chunk_id: c1.clone(),
+                    rrf_score: 0.5,
+                    timestamp_created: now_ms - 7 * 86_400_000,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: None,
+                },
+                ChunkMetaForRerank {
+                    chunk_id: c2.clone(),
+                    rrf_score: 0.4,
+                    timestamp_created: now_ms,
+                    project_id: Some("p".to_string()),
+                    chunk_type: ChunkType::Code,
+                    text: None,
+                },
+            ],
+            Some(SearchContext {
+                current_project: Some("p".to_string()),
+                preferred_types: vec![ChunkType::Code],
+                ranking_time_ms: Some(now_ms),
+            }),
+        );
+        assert_eq!(reranked.len(), 2);
 
-        assert_eq!(config.dense_k, 100);
-        assert_eq!(config.sparse_k, 100);
-        assert!(config.enable_sparse);
+        let ce_searcher = HybridSearcher::new(
+            Arc::new(DenseSearcher::with_embedder(
+                Arc::new(MockEmbedder::new()),
+                DenseSearchConfig {
+                    persist: false,
+                    ..Default::default()
+                },
+            )),
+            None,
+            HybridConfig {
+                enable_sparse: false,
+                reranker: RerankerConfig {
+                    mode: RerankerMode::CrossEncoder,
+                    rrf_weight: 0.2,
+                    recency_weight: 0.0,
+                    recency_half_life_days: 7.0,
+                    project_weight: 0.0,
+                    type_weight: 0.0,
+                    query_text_weight: 0.0,
+                    cross_encoder_weight: 1.0,
+                },
+                ..Default::default()
+            },
+        );
+        let ce = ce_searcher.rerank_with_metadata_for_query(
+            "query aware retrieval",
+            vec![
+                HybridSearchResult {
+                    chunk_id: c1.clone(),
+                    final_score: 0.5,
+                    dense_rank: Some(1),
+                    sparse_rank: None,
+                },
+                HybridSearchResult {
+                    chunk_id: c2.clone(),
+                    final_score: 0.5,
+                    dense_rank: Some(2),
+                    sparse_rank: None,
+                },
+            ],
+            vec![
+                ChunkMetaForRerank {
+                    chunk_id: c1.clone(),
+                    rrf_score: 0.5,
+                    timestamp_created: 0,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: Some("hybrid retrieval with query-aware ranking".to_string()),
+                },
+                ChunkMetaForRerank {
+                    chunk_id: c2,
+                    rrf_score: 0.5,
+                    timestamp_created: 0,
+                    project_id: None,
+                    chunk_type: ChunkType::Doc,
+                    text: Some("totally unrelated text".to_string()),
+                },
+            ],
+            None,
+        );
+        assert_eq!(ce.len(), 2);
+        #[cfg(feature = "cross-encoder-reranker")]
+        assert_eq!(ce[0].chunk_id, c1);
+        #[cfg(not(feature = "cross-encoder-reranker"))]
+        assert_eq!(ce_searcher.reranker_mode(), RerankerMode::Feature);
     }
 }

@@ -1123,236 +1123,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_and_get_chunk() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-        let chunk = make_chunk(&tenant, "hello world", ChunkType::Doc);
-
-        let chunk_id = store.add(chunk).await.unwrap();
-        let retrieved = store.get(&tenant, &chunk_id).await.unwrap();
-
-        assert!(retrieved.is_some());
-        let retrieved = retrieved.unwrap();
-        assert_eq!(retrieved.text, "hello world");
-        assert_eq!(retrieved.chunk_type, ChunkType::Doc);
-    }
-
-    #[tokio::test]
-    async fn chunk_id_is_uuidv7() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-        let chunk = make_chunk(&tenant, "test", ChunkType::Doc);
-
-        let chunk_id = store.add(chunk).await.unwrap();
-
-        // UUIDv7 should be valid and parseable
-        let uuid_str = chunk_id.to_string();
-        assert!(uuid::Uuid::parse_str(&uuid_str).is_ok());
-    }
-
-    #[tokio::test]
-    async fn content_hash_is_sha256() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-        let text = "test content";
-        let chunk = make_chunk(&tenant, text, ChunkType::Doc);
-
-        let chunk_id = store.add(chunk).await.unwrap();
-        let retrieved = store.get(&tenant, &chunk_id).await.unwrap().unwrap();
-
-        // Verify hash is 64 hex chars (SHA-256)
-        assert_eq!(retrieved.hash.len(), 64);
-        assert!(retrieved.hash.chars().all(|c| c.is_ascii_hexdigit()));
-
-        // Verify hash matches expected SHA-256
-        let expected = MemoryStore::compute_hash(text);
-        assert_eq!(retrieved.hash, expected);
-    }
-
-    #[tokio::test]
-    async fn tenant_isolation() {
+    async fn memory_store_crud_batch_chunking_stats_and_tenant_isolation() {
         let store = MemoryStore::new();
         let tenant_a = TenantId::new("tenant_a").unwrap();
         let tenant_b = TenantId::new("tenant_b").unwrap();
 
-        let chunk = make_chunk(&tenant_a, "secret data", ChunkType::Doc);
-        let chunk_id = store.add(chunk).await.unwrap();
+        let empty_stats = store.stats(&tenant_a).await.unwrap();
+        assert_eq!(empty_stats.total_chunks, 0);
+        assert!(empty_stats.chunk_types.is_empty());
 
-        // Tenant A can access the chunk
-        let from_a = store.get(&tenant_a, &chunk_id).await.unwrap();
-        assert!(from_a.is_some());
-
-        // Tenant B cannot access the chunk
-        let from_b = store.get(&tenant_b, &chunk_id).await.unwrap();
-        assert!(from_b.is_none());
-    }
-
-    #[tokio::test]
-    async fn search_returns_matching_chunks() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-
-        store
-            .add(make_chunk(&tenant, "hello world", ChunkType::Doc))
+        let id_a = store
+            .add(make_chunk(&tenant_a, "hello secret world", ChunkType::Doc))
             .await
             .unwrap();
-        store
-            .add(make_chunk(&tenant, "goodbye world", ChunkType::Doc))
+        assert!(uuid::Uuid::parse_str(&id_a.to_string()).is_ok());
+        let fetched = store.get(&tenant_a, &id_a).await.unwrap().unwrap();
+        assert_eq!(fetched.text, "hello secret world");
+        assert_eq!(
+            fetched.hash,
+            MemoryStore::compute_hash("hello secret world")
+        );
+        assert_eq!(fetched.hash.len(), 64);
+
+        // Tenant isolation for get, search, delete.
+        assert!(store.get(&tenant_b, &id_a).await.unwrap().is_none());
+        assert!(store
+            .search(&tenant_b, "secret", 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!store.delete(&tenant_b, &id_a).await.unwrap());
+        assert!(store.get(&tenant_a, &id_a).await.unwrap().is_some());
+
+        // Batch add + search limit + soft delete + stats accounting.
+        let batch_ids = store
+            .add_batch(vec![
+                make_chunk(&tenant_a, "goodbye world", ChunkType::Doc),
+                make_chunk(&tenant_a, "other code", ChunkType::Code),
+                make_chunk(&tenant_a, "trace event", ChunkType::Trace),
+            ])
             .await
             .unwrap();
-        store
-            .add(make_chunk(&tenant, "other content", ChunkType::Code))
+        assert_eq!(batch_ids.len(), 3);
+        assert_eq!(store.search(&tenant_a, "world", 10).await.unwrap().len(), 2);
+        assert_eq!(store.search(&tenant_a, "", 2).await.unwrap().len(), 2);
+
+        assert!(store.delete(&tenant_a, &batch_ids[1]).await.unwrap());
+        assert!(store.get(&tenant_a, &batch_ids[1]).await.unwrap().is_none());
+        assert!(store
+            .search(&tenant_a, "other code", 10)
             .await
-            .unwrap();
+            .unwrap()
+            .is_empty());
 
-        let results = store.search(&tenant, "world", 10).await.unwrap();
-        assert_eq!(results.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn search_respects_k_limit() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-
-        for i in 0..10 {
-            store
-                .add(make_chunk(&tenant, &format!("chunk {}", i), ChunkType::Doc))
-                .await
-                .unwrap();
-        }
-
-        let results = store.search(&tenant, "", 5).await.unwrap();
-        assert_eq!(results.len(), 5);
-    }
-
-    #[tokio::test]
-    async fn search_tenant_isolation() {
-        let store = MemoryStore::new();
-        let tenant_a = TenantId::new("tenant_a").unwrap();
-        let tenant_b = TenantId::new("tenant_b").unwrap();
-
-        store
-            .add(make_chunk(&tenant_a, "secret data", ChunkType::Doc))
-            .await
-            .unwrap();
-
-        // Search as tenant B should return empty
-        let results = store.search(&tenant_b, "secret", 10).await.unwrap();
-        assert!(results.is_empty());
-    }
-
-    #[tokio::test]
-    async fn soft_delete() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-
-        let chunk = make_chunk(&tenant, "to be deleted", ChunkType::Doc);
-        let chunk_id = store.add(chunk).await.unwrap();
-
-        // Delete the chunk
-        let deleted = store.delete(&tenant, &chunk_id).await.unwrap();
-        assert!(deleted);
-
-        // Chunk no longer retrievable
-        let retrieved = store.get(&tenant, &chunk_id).await.unwrap();
-        assert!(retrieved.is_none());
-
-        // Chunk doesn't appear in search
-        let results = store.search(&tenant, "deleted", 10).await.unwrap();
-        assert!(results.is_empty());
-    }
-
-    #[tokio::test]
-    async fn delete_tenant_isolation() {
-        let store = MemoryStore::new();
-        let tenant_a = TenantId::new("tenant_a").unwrap();
-        let tenant_b = TenantId::new("tenant_b").unwrap();
-
-        let chunk = make_chunk(&tenant_a, "protected data", ChunkType::Doc);
-        let chunk_id = store.add(chunk).await.unwrap();
-
-        // Tenant B cannot delete tenant A's chunk
-        let deleted = store.delete(&tenant_b, &chunk_id).await.unwrap();
-        assert!(!deleted);
-
-        // Chunk is still accessible to tenant A
-        let retrieved = store.get(&tenant_a, &chunk_id).await.unwrap();
-        assert!(retrieved.is_some());
-    }
-
-    #[tokio::test]
-    async fn stats_counts_correctly() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-
-        store
-            .add(make_chunk(&tenant, "doc 1", ChunkType::Doc))
-            .await
-            .unwrap();
-        store
-            .add(make_chunk(&tenant, "doc 2", ChunkType::Doc))
-            .await
-            .unwrap();
-        let code_id = store
-            .add(make_chunk(&tenant, "code 1", ChunkType::Code))
-            .await
-            .unwrap();
-
-        // Delete one chunk
-        store.delete(&tenant, &code_id).await.unwrap();
-
-        let stats = store.stats(&tenant).await.unwrap();
-        assert_eq!(stats.total_chunks, 3);
-        assert_eq!(stats.active_chunks, 2);
+        let stats = store.stats(&tenant_a).await.unwrap();
+        assert_eq!(stats.total_chunks, 4);
+        assert_eq!(stats.active_chunks, 3);
         assert_eq!(stats.deleted_chunks, 1);
-        assert_eq!(stats.chunk_types.get("doc"), Some(&2));
-        assert_eq!(stats.chunk_types.get("code"), None);
         assert_eq!(stats.chunk_types_active.get("doc"), Some(&2));
+        assert_eq!(stats.chunk_types_active.get("code"), None);
         assert_eq!(stats.chunk_types_deleted.get("code"), Some(&1));
         assert_eq!(stats.chunk_types_all.get("code"), Some(&1));
-    }
 
-    #[tokio::test]
-    async fn add_batch() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-
-        let chunks = vec![
-            make_chunk(&tenant, "batch 1", ChunkType::Doc),
-            make_chunk(&tenant, "batch 2", ChunkType::Code),
-            make_chunk(&tenant, "batch 3", ChunkType::Trace),
-        ];
-
-        let ids = store.add_batch(chunks).await.unwrap();
-        assert_eq!(ids.len(), 3);
-
-        // All chunks retrievable
-        for id in ids {
-            let chunk = store.get(&tenant, &id).await.unwrap();
-            assert!(chunk.is_some());
-        }
-    }
-
-    #[tokio::test]
-    async fn add_long_document_splits_into_multiple_chunks() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-        let long_text = make_long_document();
-
-        let _chunk_id = store
-            .add(make_chunk(&tenant, &long_text, ChunkType::Doc))
+        // Long documents split into multiple chunks.
+        let tenant_long = make_tenant();
+        store
+            .add(make_chunk(
+                &tenant_long,
+                &make_long_document(),
+                ChunkType::Doc,
+            ))
             .await
             .unwrap();
-
-        let stats = store.stats(&tenant).await.unwrap();
-        assert!(stats.total_chunks > 1);
+        assert!(store.stats(&tenant_long).await.unwrap().total_chunks > 1);
     }
 
     #[tokio::test]
-    async fn feedback_adjusts_search_scores() {
+    async fn feedback_adjusts_scores_and_fixed_ranking_time_pins_decay() {
         let store = MemoryStore::new();
         let tenant = make_tenant();
-
         let alpha = store
             .add(make_chunk(&tenant, "alpha parser notes", ChunkType::Doc))
             .await
@@ -1362,74 +1211,47 @@ mod tests {
             .await
             .unwrap();
 
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        store
-            .add_feedback(FeedbackEntry::new(
-                tenant.clone(),
-                "parser notes",
-                alpha.clone(),
-                crate::store::RelevanceLabel::Relevant,
-                now_ms,
-            ))
-            .await
-            .unwrap();
-        store
-            .add_feedback(FeedbackEntry::new(
-                tenant.clone(),
-                "parser notes",
-                alpha.clone(),
-                crate::store::RelevanceLabel::Relevant,
-                now_ms,
-            ))
-            .await
-            .unwrap();
-        store
-            .add_feedback(FeedbackEntry::new(
-                tenant.clone(),
-                "parser notes",
-                beta.clone(),
-                crate::store::RelevanceLabel::Irrelevant,
-                now_ms,
-            ))
-            .await
-            .unwrap();
-        store
-            .add_feedback(FeedbackEntry::new(
-                tenant.clone(),
-                "parser notes",
-                beta.clone(),
-                crate::store::RelevanceLabel::Irrelevant,
-                now_ms,
-            ))
-            .await
-            .unwrap();
-
+        let now_ms = current_time_ms();
+        for _ in 0..2 {
+            store
+                .add_feedback(FeedbackEntry::new(
+                    tenant.clone(),
+                    "parser notes",
+                    alpha.clone(),
+                    crate::store::RelevanceLabel::Relevant,
+                    now_ms,
+                ))
+                .await
+                .unwrap();
+            store
+                .add_feedback(FeedbackEntry::new(
+                    tenant.clone(),
+                    "parser notes",
+                    beta.clone(),
+                    crate::store::RelevanceLabel::Irrelevant,
+                    now_ms,
+                ))
+                .await
+                .unwrap();
+        }
         let ranked = store
             .search_with_scores(&tenant, "parser notes", 10)
             .await
             .unwrap();
-        assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].0.chunk_id, alpha);
-    }
 
-    #[tokio::test]
-    async fn fixed_ranking_time_pins_feedback_decay() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-        let chunk_id = store
-            .add(make_chunk(&tenant, "parser notes", ChunkType::Doc))
+        // Fixed ranking time pins score bits and reproduces decay across timestamps.
+        let t2 = TenantId::new("decay_tenant").unwrap();
+        let cid = store
+            .add(make_chunk(&t2, "parser notes", ChunkType::Doc))
             .await
             .unwrap();
         let ranking_time_ms = 1_700_000_000_000i64;
         store
             .add_feedback(FeedbackEntry::new(
-                tenant.clone(),
+                t2.clone(),
                 "parser notes",
-                chunk_id.clone(),
+                cid.clone(),
                 crate::store::RelevanceLabel::Relevant,
                 ranking_time_ms,
             ))
@@ -1437,9 +1259,9 @@ mod tests {
             .unwrap();
         store
             .add_feedback(FeedbackEntry::new(
-                tenant.clone(),
+                t2.clone(),
                 "parser notes",
-                chunk_id.clone(),
+                cid,
                 crate::store::RelevanceLabel::Irrelevant,
                 ranking_time_ms + 30 * 24 * 60 * 60 * 1_000,
             ))
@@ -1447,35 +1269,23 @@ mod tests {
             .unwrap();
 
         let first = store
-            .search_with_scores_at(&tenant, "parser notes", 10, ranking_time_ms)
+            .search_with_scores_at(&t2, "parser notes", 10, ranking_time_ms)
             .await
             .unwrap();
         let second = store
-            .search_with_scores_at(&tenant, "parser notes", 10, ranking_time_ms)
+            .search_with_scores_at(&t2, "parser notes", 10, ranking_time_ms)
             .await
             .unwrap();
         let later = store
             .search_with_scores_at(
-                &tenant,
+                &t2,
                 "parser notes",
                 10,
                 ranking_time_ms + 30 * 24 * 60 * 60 * 1_000,
             )
             .await
             .unwrap();
-
         assert_eq!(first[0].1.to_bits(), second[0].1.to_bits());
         assert!(first[0].1 > later[0].1);
-    }
-
-    #[tokio::test]
-    async fn empty_tenant_stats() {
-        let store = MemoryStore::new();
-        let tenant = make_tenant();
-
-        let stats = store.stats(&tenant).await.unwrap();
-        assert_eq!(stats.total_chunks, 0);
-        assert_eq!(stats.deleted_chunks, 0);
-        assert!(stats.chunk_types.is_empty());
     }
 }

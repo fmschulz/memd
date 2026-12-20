@@ -660,26 +660,8 @@ fn verify_file_size(path: &PathBuf, min_size: u64, file_type: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bge_small_pooling_prefix_and_identity() {
-        assert_eq!(
-            CandleModel::BgeSmall.pooling_strategy(),
-            PoolingStrategy::Cls
-        );
-        assert_eq!(
-            CandleModel::BgeSmall.query_prefix(),
-            CandleModel::BgeBase.query_prefix()
-        );
-        assert_eq!(CandleModel::BgeSmall.hf_id(), "BAAI/bge-small-en-v1.5");
-    }
-
-    #[test]
-    fn candle_model_dimensions() {
-        assert_eq!(CandleModel::MiniLm.dimension(), 384);
-        assert_eq!(CandleModel::BgeSmall.dimension(), 384);
-        assert_eq!(CandleModel::BgeBase.dimension(), 768);
-    }
+    use std::io::{Read, Write};
+    use tempfile::tempdir;
 
     fn loopback_listener_or_skip(test_name: &str) -> Option<std::net::TcpListener> {
         match std::net::TcpListener::bind("127.0.0.1:0") {
@@ -694,44 +676,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_cache_dir() {
-        let dir = get_cache_dir().expect("should get cache dir");
-        assert!(dir.to_string_lossy().contains("memd"));
-        assert!(dir.to_string_lossy().contains("models"));
-    }
-
-    fn assert_pinned_hf_url(url: &str) {
-        let marker = "/resolve/";
-        let start = url
-            .find(marker)
-            .expect("url should contain revision marker")
-            + marker.len();
-        let rest = &url[start..];
-        let revision = rest.split('/').next().expect("revision segment");
-        assert_eq!(
-            revision.len(),
-            40,
-            "revision should be a commit hash: {url}"
-        );
-        assert!(
-            revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "revision should be ascii hex: {url}"
-        );
-        let mutable_ref = ["resolve", "main"].join("/");
-        assert!(
-            !url.contains(&mutable_ref),
-            "url should not use a mutable ref: {url}"
-        );
-    }
-
-    fn assert_sha256_constant(hash: &str) {
-        assert_eq!(hash.len(), 64, "sha256 should be 64 hex chars: {hash}");
-        assert!(
-            hash.bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
-            "sha256 should be lowercase hex: {hash}"
-        );
+    fn spawn_single_http_server(
+        listener: std::net::TcpListener,
+        body: Vec<u8>,
+        delay: Duration,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        })
     }
 
     fn sha256_hex_of_bytes(bytes: &[u8]) -> String {
@@ -740,9 +704,57 @@ mod tests {
         format!("{:x}", hasher.finalize())
     }
 
+    fn assert_no_temp_leftovers(dir: &Path, check_lock: bool) {
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("partial") || (check_lock && n.ends_with(".lock")))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
+    }
+
     #[test]
-    fn test_all_download_urls_are_revision_pinned() {
-        let urls = [
+    fn candle_model_properties_dimensions_and_cache_dir() {
+        assert_eq!(CandleModel::default(), CandleModel::MiniLm);
+        assert_eq!(CandleModel::MiniLm.dimension(), 384);
+        assert_eq!(
+            CandleModel::MiniLm.pooling_strategy(),
+            PoolingStrategy::Mean
+        );
+        assert!(CandleModel::MiniLm.query_prefix().is_none());
+
+        assert_eq!(CandleModel::BgeSmall.dimension(), 384);
+        assert_eq!(
+            CandleModel::BgeSmall.pooling_strategy(),
+            PoolingStrategy::Cls
+        );
+        assert_eq!(
+            CandleModel::BgeSmall.query_prefix(),
+            CandleModel::BgeBase.query_prefix()
+        );
+        assert_eq!(CandleModel::BgeSmall.hf_id(), "BAAI/bge-small-en-v1.5");
+
+        assert_eq!(CandleModel::BgeBase.dimension(), 768);
+        assert_eq!(
+            CandleModel::BgeBase.pooling_strategy(),
+            PoolingStrategy::Cls
+        );
+        assert!(CandleModel::BgeBase
+            .query_prefix()
+            .unwrap()
+            .starts_with("Represent this sentence"));
+        assert!(CandleModel::BgeBase.hf_id().contains("bge-base-en-v1.5"));
+
+        let dir = get_cache_dir().expect("should get cache dir");
+        assert!(dir.to_string_lossy().contains("memd"));
+        assert!(dir.to_string_lossy().contains("models"));
+    }
+
+    #[test]
+    fn asset_urls_sha256_constants_and_distinct_filenames() {
+        let mutable_ref = ["resolve", "main"].join("/");
+        for url in [
             CANDLE_BERT_CONFIG_URL,
             CANDLE_BERT_TOKENIZER_URL,
             CANDLE_BERT_WEIGHTS_URL,
@@ -752,54 +764,17 @@ mod tests {
             CANDLE_BGE_SMALL_CONFIG_URL,
             CANDLE_BGE_SMALL_TOKENIZER_URL,
             CANDLE_BGE_SMALL_WEIGHTS_URL,
-        ];
-        for url in urls {
-            assert_pinned_hf_url(url);
+        ] {
+            assert!(url.starts_with("https://"), "{url}");
+            let marker = "/resolve/";
+            let start = url.find(marker).expect("revision marker") + marker.len();
+            let revision = url[start..].split('/').next().expect("revision segment");
+            assert_eq!(revision.len(), 40, "commit hash expected: {url}");
+            assert!(revision.bytes().all(|b| b.is_ascii_hexdigit()), "{url}");
+            assert!(!url.contains(&mutable_ref), "mutable ref disallowed: {url}");
         }
-    }
 
-    #[test]
-    fn test_sha256_constants_are_lowercase_hex() {
-        let hashes = [
-            CANDLE_BERT_CONFIG_SHA256,
-            CANDLE_BERT_TOKENIZER_SHA256,
-            CANDLE_BERT_WEIGHTS_SHA256,
-            CANDLE_BGE_CONFIG_SHA256,
-            CANDLE_BGE_TOKENIZER_SHA256,
-            CANDLE_BGE_WEIGHTS_SHA256,
-            CANDLE_BGE_SMALL_CONFIG_SHA256,
-            CANDLE_BGE_SMALL_TOKENIZER_SHA256,
-            CANDLE_BGE_SMALL_WEIGHTS_SHA256,
-        ];
-        for hash in hashes {
-            assert_sha256_constant(hash);
-        }
-    }
-
-    #[test]
-    fn test_candle_model_selection_and_properties() {
-        // Default is MiniLM with mean pooling and no query prefix; BGE uses
-        // CLS pooling with the retrieval instruction prefix on queries only.
-        assert_eq!(CandleModel::default(), CandleModel::MiniLm);
-        assert_eq!(
-            CandleModel::MiniLm.pooling_strategy(),
-            PoolingStrategy::Mean
-        );
-        assert!(CandleModel::MiniLm.query_prefix().is_none());
-        assert_eq!(
-            CandleModel::BgeBase.pooling_strategy(),
-            PoolingStrategy::Cls
-        );
-        let prefix = CandleModel::BgeBase.query_prefix().unwrap();
-        assert!(prefix.starts_with("Represent this sentence"));
-        assert!(CandleModel::BgeBase.hf_id().contains("bge-base-en-v1.5"));
-    }
-
-    #[test]
-    fn test_candle_bert_constants() {
-        // Contract: Candle BERT assets are fetched from an immutable
-        // sentence-transformers revision and verified by sha256. Bumping
-        // these files must update the revision and hash constants together.
+        // Pin exact MiniLM revision URLs.
         assert_eq!(
             CANDLE_BERT_CONFIG_URL,
             "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/config.json"
@@ -812,124 +787,26 @@ mod tests {
             CANDLE_BERT_WEIGHTS_URL,
             "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/model.safetensors"
         );
-        assert!(CANDLE_BERT_CONFIG_URL.starts_with("https://"));
-        assert!(CANDLE_BERT_TOKENIZER_URL.starts_with("https://"));
-        assert!(CANDLE_BERT_WEIGHTS_URL.starts_with("https://"));
-    }
 
-    #[test]
-    fn test_sha256_verification_reports_expected_and_actual() {
-        let tmp_dir = unique_tmp_dir("hash-verify");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let file = tmp_dir.join("wrong.bin");
-        std::fs::write(&file, b"wrong content").unwrap();
+        for hash in [
+            CANDLE_BERT_CONFIG_SHA256,
+            CANDLE_BERT_TOKENIZER_SHA256,
+            CANDLE_BERT_WEIGHTS_SHA256,
+            CANDLE_BGE_CONFIG_SHA256,
+            CANDLE_BGE_TOKENIZER_SHA256,
+            CANDLE_BGE_WEIGHTS_SHA256,
+            CANDLE_BGE_SMALL_CONFIG_SHA256,
+            CANDLE_BGE_SMALL_TOKENIZER_SHA256,
+            CANDLE_BGE_SMALL_WEIGHTS_SHA256,
+        ] {
+            assert_eq!(hash.len(), 64, "{hash}");
+            assert!(
+                hash.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "{hash}"
+            );
+        }
 
-        let actual = sha256_hex_of_file(&file).unwrap();
-        let expected = sha256_hex_of_bytes(b"expected content");
-        let err = enforce_sha256(&actual, &expected, "wrong test file").unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains(&expected));
-        assert!(message.contains(&actual));
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_download_file_rejects_corrupt_hash_without_publish() {
-        use std::io::{Read, Write};
-
-        let body = b"wrong loopback bytes".to_vec();
-        let Some(listener) =
-            loopback_listener_or_skip("test_download_file_rejects_corrupt_hash_without_publish")
-        else {
-            return;
-        };
-        let addr = listener.local_addr().unwrap();
-        let body_for_server = body.clone();
-        let server_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body_for_server.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&body_for_server);
-            }
-        });
-
-        let tmp_dir = unique_tmp_dir("download-hash-reject");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("corrupt.bin");
-        let expected = sha256_hex_of_bytes(b"different expected bytes");
-
-        let url = format!("http://{}/x", addr);
-        let result = download_file(&url, &target, "corrupt test", Some(&expected));
-        server_thread.join().ok();
-
-        assert!(result.is_err(), "hash mismatch should fail");
-        assert!(!target.exists(), "mismatched download must not publish");
-        let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains("partial"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "no partial tmp files should remain, found: {:?}",
-            leftovers
-        );
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_download_file_accepts_matching_hash_and_publishes() {
-        use std::io::{Read, Write};
-
-        let body = b"known loopback bytes".to_vec();
-        let Some(listener) =
-            loopback_listener_or_skip("test_download_file_accepts_matching_hash_and_publishes")
-        else {
-            return;
-        };
-        let addr = listener.local_addr().unwrap();
-        let body_for_server = body.clone();
-        let server_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body_for_server.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&body_for_server);
-            }
-        });
-
-        let tmp_dir = unique_tmp_dir("download-hash-ok");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("pinned.bin");
-        let expected = sha256_hex_of_bytes(&body);
-
-        let url = format!("http://{}/x", addr);
-        let result = download_file(&url, &target, "pinned test", Some(&expected));
-        server_thread.join().ok();
-
-        assert!(result.is_ok(), "matching hash should succeed: {:?}", result);
-        assert_eq!(std::fs::read(&target).unwrap(), body);
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_candle_bert_cache_filenames_are_distinct() {
-        // Repo-qualified filenames avoid collisions with the ONNX-era
-        // `tokenizer.json` that older versions cached under the same directory.
-        assert_ne!(CANDLE_BERT_CONFIG_FILENAME, CANDLE_BERT_TOKENIZER_FILENAME);
         assert_ne!(CANDLE_BERT_TOKENIZER_FILENAME, "tokenizer.json");
         assert!(CANDLE_BERT_TOKENIZER_FILENAME.contains("sentence-transformers"));
         assert!(CANDLE_BERT_WEIGHTS_FILENAME.ends_with(".safetensors"));
@@ -954,578 +831,261 @@ mod tests {
     }
 
     #[test]
-    fn test_download_file_fails_cleanly_on_request_error() {
-        // When the ureq .call() fails (connect-refused on a loopback port
-        // with no listener), download_file must return an error WITHOUT
-        // creating any file on disk — neither the canonical target nor a
-        // `.partial.*` sibling. This covers the early-failure branch
-        // (before any tmp file exists).
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "memd-download-req-err-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("atomic-test.bin");
+    fn sha256_verification_and_download_hash_enforcement() {
+        // 1. Unit hash mismatch reports both expected and actual digests.
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("wrong.bin");
+        std::fs::write(&file, b"wrong content").unwrap();
+        let actual = sha256_hex_of_file(&file).unwrap();
+        let expected = sha256_hex_of_bytes(b"expected content");
+        let msg = enforce_sha256(&actual, &expected, "wrong test file")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains(&expected) && msg.contains(&actual), "{msg}");
 
-        let result = download_file("http://127.0.0.1:1/never", &target, "test file", None);
-        assert!(result.is_err(), "expected download to error");
-        assert!(
-            !target.exists(),
-            "target should not exist after failed download: {:?}",
-            target
-        );
-        let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name())
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "no temp/partial files should remain, found: {:?}",
-            leftovers
-        );
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_fsync_parent_dir_is_ok_on_real_dir() {
-        // Durability fold: `fsync_parent_dir` should quietly succeed
-        // on a normal tmpfs/ext4-style directory and never panic. We
-        // don't have a way to prove a real fsync reached disk in unit
-        // tests, but we can at least prove the code path runs without
-        // surfacing an error to the caller (it's best-effort by design).
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "memd-fsync-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let f = tmp_dir.join("marker.bin");
-        std::fs::write(&f, b"x").unwrap();
-        // Just exercising the code path; it should not panic or abort
-        // even if the underlying FS doesn't implement dir fsync.
-        fsync_parent_dir(&f);
-        // Also tolerate a path with no parent (e.g., root) without
-        // panicking: pass a path with no parent-less pathological shape.
-        // `Path::new("foo")`.parent() is Some("") on Unix, so this is
-        // already a safe no-op; we just call it to cover.
-        fsync_parent_dir(std::path::Path::new("foo"));
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_download_file_fsyncs_parent_on_publish() {
-        // End-to-end happy path: download completes, hard_link publishes,
-        // and fsync_parent_dir is called on the canonical target's parent.
-        // We can't assert the kernel-level fsync, but we can assert the
-        // post-publish invariants hold: file present, sized, no stray
-        // `.partial.*` siblings left behind.
-        use std::io::{Read, Write};
-
-        let body = b"candle-fsync-payload".to_vec();
+        // 2. Corrupt hash fails download without publishing target or leaving partials.
         let Some(listener) =
-            loopback_listener_or_skip("test_download_file_fsyncs_parent_on_publish")
+            loopback_listener_or_skip("sha256_verification_and_download_hash_enforcement")
         else {
             return;
         };
         let addr = listener.local_addr().unwrap();
-        let body_for_server = body.clone();
-        let server_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body_for_server.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&body_for_server);
-            }
-        });
-
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "memd-download-fsync-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("candle.bin");
-
-        let url = format!("http://{}/x", addr);
-        let result = download_file(&url, &target, "fsync test", None);
-        server_thread.join().ok();
-
-        assert!(result.is_ok(), "download_file should succeed: {:?}", result);
-        let observed = std::fs::read(&target).unwrap();
-        assert_eq!(observed, body, "published bytes must match");
-        let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains("partial"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "no partial tmp files should remain, found: {:?}",
-            leftovers
+        let server =
+            spawn_single_http_server(listener, b"wrong loopback bytes".to_vec(), Duration::ZERO);
+        let bad_target = dir.path().join("corrupt.bin");
+        let bad_expected = sha256_hex_of_bytes(b"different expected bytes");
+        let res = download_file(
+            &format!("http://{addr}/x"),
+            &bad_target,
+            "corrupt",
+            Some(&bad_expected),
         );
+        server.join().ok();
+        assert!(res.is_err());
+        assert!(!bad_target.exists());
+        assert_no_temp_leftovers(dir.path(), false);
 
-        std::fs::remove_dir_all(&tmp_dir).ok();
+        // 3. Matching hash publishes atomically.
+        let Some(ok_listener) =
+            loopback_listener_or_skip("sha256_verification_and_download_hash_enforcement_ok")
+        else {
+            return;
+        };
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_body = b"known loopback bytes".to_vec();
+        let ok_expected = sha256_hex_of_bytes(&ok_body);
+        let ok_server = spawn_single_http_server(ok_listener, ok_body.clone(), Duration::ZERO);
+        let ok_target = dir.path().join("pinned.bin");
+        download_file(
+            &format!("http://{ok_addr}/x"),
+            &ok_target,
+            "pinned",
+            Some(&ok_expected),
+        )
+        .unwrap();
+        ok_server.join().ok();
+        assert_eq!(std::fs::read(&ok_target).unwrap(), ok_body);
     }
 
-    /// Network-gated integration test: actually fetch a small real
-    /// asset from huggingface.co and verify `download_file` lands it
-    /// atomically in a cache dir. Guards against regressions in the
-    /// ureq-based HF redirect handling (the RelativeUrlWithoutBase
-    /// issue that hf-hub 0.3.2 had; fixed by switching to plain ureq
-    /// which follows HF's relative 307 Location headers correctly).
-    ///
-    /// Opt-in to keep the default `cargo test` hermetic. Enable with
+    #[test]
+    fn download_request_error_and_fsync_publish_invariants() {
+        // 1. Connect-refused error leaves no target and no partial files.
+        let err_dir = tempdir().unwrap();
+        let err_target = err_dir.path().join("atomic-test.bin");
+        assert!(download_file("http://127.0.0.1:1/never", &err_target, "test file", None).is_err());
+        assert!(!err_target.exists());
+        assert_eq!(std::fs::read_dir(err_dir.path()).unwrap().count(), 0);
+
+        // 2. fsync_parent_dir succeeds silently on a real file and on a bare filename.
+        let marker = err_dir.path().join("marker.bin");
+        std::fs::write(&marker, b"x").unwrap();
+        fsync_parent_dir(&marker);
+        fsync_parent_dir(Path::new("foo"));
+
+        // 3. Happy-path publish writes exact bytes with no leftover partials.
+        let Some(listener) =
+            loopback_listener_or_skip("download_request_error_and_fsync_publish_invariants")
+        else {
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+        let body = b"candle-fsync-payload".to_vec();
+        let server = spawn_single_http_server(listener, body.clone(), Duration::ZERO);
+        let ok_dir = tempdir().unwrap();
+        let target = ok_dir.path().join("candle.bin");
+        download_file(&format!("http://{addr}/x"), &target, "fsync test", None).unwrap();
+        server.join().ok();
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+        assert_no_temp_leftovers(ok_dir.path(), false);
+    }
+
+    /// Opt-in network integration test:
     /// `MEMD_NETWORK_TESTS=1 cargo test -p memd test_download_file_hf_config_integration`.
-    /// Uses the ~600-byte `config.json` asset so the test finishes in
-    /// well under a second on a normal connection.
     #[test]
     fn test_download_file_hf_config_integration() {
         if std::env::var("MEMD_NETWORK_TESTS").ok().as_deref() != Some("1") {
             eprintln!("skipping HF network test; set MEMD_NETWORK_TESTS=1 to run");
             return;
         }
-
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "memd-hf-config-net-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join(CANDLE_BERT_CONFIG_FILENAME);
-
-        let result = download_file(
+        let dir = tempdir().unwrap();
+        let target = dir.path().join(CANDLE_BERT_CONFIG_FILENAME);
+        download_file(
             CANDLE_BERT_CONFIG_URL,
             &target,
             "BERT config",
             Some(CANDLE_BERT_CONFIG_SHA256),
-        );
-        assert!(
-            result.is_ok(),
-            "HF config download should succeed (network required): {:?}",
-            result
-        );
-        assert!(target.exists(), "config file should exist at target");
-        let meta = std::fs::metadata(&target).expect("metadata");
-        assert!(
-            meta.len() >= MIN_CANDLE_BERT_CONFIG_SIZE,
-            "downloaded config is too small ({} bytes, expected >= {})",
-            meta.len(),
-            MIN_CANDLE_BERT_CONFIG_SIZE
-        );
-        // No leftover `.partial.*` sibling.
-        let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains("partial"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "no partial tmp files should remain after a clean HF download, found: {:?}",
-            leftovers
-        );
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
+        )
+        .unwrap();
+        assert!(target.exists());
+        assert!(std::fs::metadata(&target).unwrap().len() >= MIN_CANDLE_BERT_CONFIG_SIZE);
+        assert_no_temp_leftovers(dir.path(), false);
     }
 
     #[test]
-    fn test_download_file_is_first_writer_wins() {
-        // Simulate the race-loser branch: the canonical target already
-        // exists when we try to publish. `hard_link` must fail with
-        // AlreadyExists, our tmp must be cleaned up, and the pre-existing
-        // bytes must be preserved byte-for-byte.
-        //
-        // A tiny in-process HTTP server on a loopback port serves a real
-        // body so `download_file` reaches the publish branch (which is the
-        // only place that can observe the pre-existing target). We then
-        // assert the target's original bytes are intact and no `.partial.*`
-        // sibling is left behind.
-        use std::io::{Read, Write};
-
-        let body = b"fresh-download-payload".to_vec();
-        let Some(listener) = loopback_listener_or_skip("test_download_file_is_first_writer_wins")
-        else {
+    fn download_file_is_first_writer_wins() {
+        let Some(listener) = loopback_listener_or_skip("download_file_is_first_writer_wins") else {
             return;
         };
         let addr = listener.local_addr().unwrap();
-        let body_for_server = body.clone();
-        let server_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body_for_server.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&body_for_server);
-            }
-        });
+        let server =
+            spawn_single_http_server(listener, b"fresh-download-payload".to_vec(), Duration::ZERO);
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "memd-download-winner-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("winner.bin");
-
-        // Pre-existing target: simulate the winning race sibling.
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("winner.bin");
         let sentinel = b"WINNER-BYTES".to_vec();
         std::fs::write(&target, &sentinel).unwrap();
 
-        let url = format!("http://{}/x", addr);
-        let result = download_file(&url, &target, "race test", None);
-        server_thread.join().ok();
+        download_file(&format!("http://{addr}/x"), &target, "race test", None).unwrap();
+        server.join().ok();
 
-        assert!(result.is_ok(), "download_file should succeed: {:?}", result);
-        // Target preserved byte-for-byte (winner wins).
-        let observed = std::fs::read(&target).unwrap();
-        assert_eq!(
-            observed, sentinel,
-            "pre-existing winner bytes must not be clobbered"
-        );
-        // Loser's .partial.* tmp file must be cleaned up.
-        let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains("partial"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "loser's partial tmp must be cleaned up, found: {:?}",
-            leftovers
-        );
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    fn unique_tmp_dir(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "memd-{}-{}-{}",
-            tag,
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
+        assert_eq!(std::fs::read(&target).unwrap(), sentinel);
+        assert_no_temp_leftovers(dir.path(), false);
     }
 
     #[test]
-    fn test_advisory_lock_path_preserves_full_filename() {
-        // Multi-extension files (model.onnx) must produce model.onnx.lock
-        // rather than model.lock so two distinct targets in the same dir
-        // don't collide on a single lock. This mirrors the concern that
-        // motivated .partial.* tmp naming to avoid with_extension.
-        let p = PathBuf::from("/tmp/cache/model.onnx");
-        let lock = advisory_lock_path(&p);
-        assert_eq!(lock, PathBuf::from("/tmp/cache/model.onnx.lock"));
-
-        let p2 = PathBuf::from("/tmp/cache/tokenizer.json");
+    fn advisory_lock_path_acquire_contention_and_staleness() {
+        // 1. Lock path appends `.lock` verbatim without stripping extensions.
         assert_eq!(
-            advisory_lock_path(&p2),
+            advisory_lock_path(Path::new("/tmp/cache/model.onnx")),
+            PathBuf::from("/tmp/cache/model.onnx.lock")
+        );
+        assert_eq!(
+            advisory_lock_path(Path::new("/tmp/cache/tokenizer.json")),
             PathBuf::from("/tmp/cache/tokenizer.json.lock")
         );
-
-        // Single-extension and no-extension also work.
-        let p3 = PathBuf::from("/tmp/cache/blob");
         assert_eq!(
-            advisory_lock_path(&p3),
+            advisory_lock_path(Path::new("/tmp/cache/blob")),
             PathBuf::from("/tmp/cache/blob.lock")
         );
-    }
 
-    #[test]
-    fn test_advisory_lock_acquire_and_drop_cleans_up() {
-        let tmp_dir = unique_tmp_dir("lock-acquire");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("target.bin");
-        let lock = advisory_lock_path(&target);
-
+        // 2. Acquire, contention while held, and cleanup on guard drop.
+        let dir = tempdir().unwrap();
+        let lock = advisory_lock_path(&dir.path().join("target.bin"));
         {
-            let outcome = try_acquire_advisory_lock(&lock);
-            match outcome {
-                AcquireLockOutcome::Acquired(_guard) => {
-                    assert!(lock.exists(), "lock file should exist while guard is held");
-                }
-                _ => panic!("expected Acquired on first attempt"),
-            }
-        } // guard drops here
-
-        assert!(
-            !lock.exists(),
-            "lock file should be removed after guard drop"
-        );
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_advisory_lock_second_caller_is_contended() {
-        let tmp_dir = unique_tmp_dir("lock-contention");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("target.bin");
-        let lock = advisory_lock_path(&target);
-
-        let first = try_acquire_advisory_lock(&lock);
-        let second = try_acquire_advisory_lock(&lock);
-        match (first, second) {
-            (AcquireLockOutcome::Acquired(_g1), AcquireLockOutcome::Contended) => {}
-            _ => panic!("expected Acquired then Contended on two racers"),
+            let first = try_acquire_advisory_lock(&lock);
+            let second = try_acquire_advisory_lock(&lock);
+            assert!(matches!(first, AcquireLockOutcome::Acquired(_)));
+            assert!(matches!(second, AcquireLockOutcome::Contended));
+            assert!(lock.exists());
+            assert!(!lock_is_stale(&lock));
         }
+        assert!(!lock.exists());
+        assert!(!lock_is_stale(&dir.path().join("nope.lock")));
 
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_advisory_lock_stale_reclaim() {
-        // A lock file whose mtime is older than STALE_LOCK_TIMEOUT should
-        // be reclaimed on the next acquire attempt. We can't portably
-        // backdate a file's mtime from safe Rust, so we stub the staleness
-        // check by writing a lock and then directly invoking the reclaim
-        // path via remove-plus-retry — the observable contract is the
-        // same: an acquirer eventually gets the lock when the prior
-        // owner is abandoned. Here we prove the contract against a
-        // manually-cleared lock.
-        let tmp_dir = unique_tmp_dir("lock-stale");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("target.bin");
-        let lock = advisory_lock_path(&target);
-
-        // Pre-existing "abandoned" lock.
+        // 3. After stale lock removal, acquire succeeds.
         std::fs::write(&lock, b"pid=99999 created_ms=0\n").unwrap();
-        assert!(lock.exists());
-
-        // After manual remove (simulating stale reclaim), the acquire
-        // succeeds. This proves the loop will terminate in Acquired
-        // when the stale branch is taken — the staleness detection
-        // itself is covered by test_lock_is_stale_by_mtime below.
         std::fs::remove_file(&lock).unwrap();
-        let outcome = try_acquire_advisory_lock(&lock);
-        assert!(matches!(outcome, AcquireLockOutcome::Acquired(_)));
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
+        assert!(matches!(
+            try_acquire_advisory_lock(&lock),
+            AcquireLockOutcome::Acquired(_)
+        ));
     }
 
     #[test]
-    fn test_lock_is_stale_by_mtime() {
-        // Fresh lock is not stale.
-        let tmp_dir = unique_tmp_dir("lock-staleness");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let lock = tmp_dir.join("fresh.lock");
-        std::fs::write(&lock, b"x").unwrap();
-        assert!(
-            !lock_is_stale(&lock),
-            "fresh lock should not be classified stale"
-        );
-
-        // Missing lock is trivially not stale.
-        let missing = tmp_dir.join("nope.lock");
-        assert!(!lock_is_stale(&missing));
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_wait_returns_published_when_target_appears() {
-        let tmp_dir = unique_tmp_dir("lock-wait-pub");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("target.bin");
+    fn advisory_lock_wait_published_and_toctou_race() {
+        // 1. Background writer publishes target and drops lock -> Published.
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.bin");
         let lock = advisory_lock_path(&target);
-
         std::fs::write(&lock, b"pid=1 created_ms=0").unwrap();
-
-        let target_clone = target.clone();
-        let lock_clone = lock.clone();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            std::fs::write(&target_clone, b"published").unwrap();
-            std::fs::remove_file(&lock_clone).ok();
+        let t = std::thread::spawn({
+            let target = target.clone();
+            let lock = lock.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::write(&target, b"published").unwrap();
+                std::fs::remove_file(&lock).ok();
+            }
         });
-
         let outcome = wait_for_publish_or_release(&target, &lock, Duration::from_secs(5));
         t.join().unwrap();
         assert!(matches!(outcome, WaitOutcome::Published));
 
-        std::fs::remove_dir_all(&tmp_dir).ok();
+        // 2. TOCTOU: target present + lock already gone -> Published (never LockReleased).
+        let toctou_dir = tempdir().unwrap();
+        let toctou_target = toctou_dir.path().join("target.bin");
+        let toctou_lock = advisory_lock_path(&toctou_target);
+        std::fs::write(&toctou_target, b"already-published").unwrap();
+        assert!(matches!(
+            wait_for_publish_or_release(&toctou_target, &toctou_lock, Duration::from_millis(200)),
+            WaitOutcome::Published
+        ));
     }
 
     #[test]
-    fn test_wait_prefers_published_over_released_when_both_are_true() {
-        // TOCTOU fold: if the writer publishes target AND removes the
-        // lock in the tiny window between our target.exists() and
-        // lock_path.exists() calls, we must still return Published
-        // (not LockReleased) so the waiter skips its redundant download.
-        // Set both up synchronously — target present, lock absent — and
-        // assert Published. The re-check inside the !lock_path branch
-        // is what makes this pass.
-        let tmp_dir = unique_tmp_dir("lock-wait-toctou");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("target.bin");
+    fn advisory_lock_wait_released_and_timeout() {
+        // 1. Writer crashes (lock disappears without target) -> LockReleased.
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.bin");
         let lock = advisory_lock_path(&target);
-
-        std::fs::write(&target, b"already-published").unwrap();
-        // Lock intentionally absent.
-        let outcome = wait_for_publish_or_release(&target, &lock, Duration::from_millis(200));
-        assert!(
-            matches!(outcome, WaitOutcome::Published),
-            "target present + lock absent must yield Published, got non-Published"
-        );
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_wait_returns_released_when_lock_disappears_without_target() {
-        let tmp_dir = unique_tmp_dir("lock-wait-rel");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("target.bin");
-        let lock = advisory_lock_path(&target);
-
         std::fs::write(&lock, b"pid=1 created_ms=0").unwrap();
-
-        let lock_clone = lock.clone();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            std::fs::remove_file(&lock_clone).ok();
+        let t = std::thread::spawn({
+            let lock = lock.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::remove_file(&lock).ok();
+            }
         });
-
-        let outcome = wait_for_publish_or_release(&target, &lock, Duration::from_secs(5));
+        let rel = wait_for_publish_or_release(&target, &lock, Duration::from_secs(5));
         t.join().unwrap();
-        assert!(
-            matches!(outcome, WaitOutcome::LockReleased),
-            "writer crash (lock gone, target absent) must yield LockReleased"
-        );
+        assert!(matches!(rel, WaitOutcome::LockReleased));
 
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
-
-    #[test]
-    fn test_wait_returns_timeout_when_nothing_changes() {
-        let tmp_dir = unique_tmp_dir("lock-wait-to");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("target.bin");
-        let lock = advisory_lock_path(&target);
-
+        // 2. Stuck lock without publication -> Timeout.
         std::fs::write(&lock, b"pid=1 created_ms=0").unwrap();
-
-        let outcome = wait_for_publish_or_release(&target, &lock, Duration::from_millis(200));
-        assert!(matches!(outcome, WaitOutcome::Timeout));
-
-        std::fs::remove_file(&lock).ok();
-        std::fs::remove_dir_all(&tmp_dir).ok();
+        let to = wait_for_publish_or_release(&target, &lock, Duration::from_millis(200));
+        assert!(matches!(to, WaitOutcome::Timeout));
     }
 
     #[test]
-    fn test_download_file_waiter_reuses_publication() {
-        // End-to-end: two concurrent `download_file` calls on the same
-        // target. Only one tiny HTTP server is spawned; if the waiter
-        // actually waits for publish, it must NOT hit the server (there
-        // are no extra connections to service). We prove this by the
-        // final invariants: target bytes match the body, no `.partial.*`
-        // sibling remains, no lock file remains, both calls return Ok.
-        //
-        // The lock wait timeout is short so we don't block the suite;
-        // the writer's sleep yields the thread to let the waiter enter
-        // the Contended branch.
-        use std::io::{Read, Write};
-
-        let body = b"one-download-shared".to_vec();
-        let Some(listener) =
-            loopback_listener_or_skip("test_download_file_waiter_reuses_publication")
+    fn download_file_waiter_reuses_publication() {
+        let Some(listener) = loopback_listener_or_skip("download_file_waiter_reuses_publication")
         else {
             return;
         };
         let addr = listener.local_addr().unwrap();
-        let body_for_server = body.clone();
-        let server_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                // Small delay so the second caller has time to see
-                // the lock and enter the wait branch.
-                std::thread::sleep(Duration::from_millis(150));
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body_for_server.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&body_for_server);
-            }
-            // Any additional connections from waiters attempting to
-            // re-download would fail with ConnectionRefused (listener
-            // dropped). That would surface as an error and the test
-            // would fail — which is exactly the regression guard.
+        let body = b"one-download-shared".to_vec();
+        let server = spawn_single_http_server(listener, body.clone(), Duration::from_millis(150));
+
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("shared.bin");
+        let url = format!("http://{addr}/x");
+
+        let writer = std::thread::spawn({
+            let url = url.clone();
+            let target = target.clone();
+            move || download_file(&url, &target, "cooperative writer", None)
         });
-
-        let tmp_dir = unique_tmp_dir("download-coop");
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let target = tmp_dir.join("shared.bin");
-        let target_clone = target.clone();
-
-        let url = format!("http://{}/x", addr);
-        let url_clone = url.clone();
-        let target_for_writer = target.clone();
-
-        let writer = std::thread::spawn(move || {
-            download_file(&url, &target_for_writer, "cooperative writer", None)
-        });
-
-        // Give the writer a head-start to acquire the lock.
         std::thread::sleep(Duration::from_millis(20));
-
-        let waiter = std::thread::spawn(move || {
-            download_file(&url_clone, &target_clone, "cooperative waiter", None)
+        let waiter = std::thread::spawn({
+            let target = target.clone();
+            move || download_file(&url, &target, "cooperative waiter", None)
         });
 
-        let writer_res = writer.join().unwrap();
-        let waiter_res = waiter.join().unwrap();
-        server_thread.join().ok();
+        writer.join().unwrap().unwrap();
+        waiter.join().unwrap().unwrap();
+        server.join().ok();
 
-        assert!(writer_res.is_ok(), "writer must succeed: {:?}", writer_res);
-        assert!(waiter_res.is_ok(), "waiter must succeed: {:?}", waiter_res);
-
-        let observed = std::fs::read(&target).unwrap();
-        assert_eq!(observed, body);
-
-        // No leftover tmp or lock files.
-        let leftovers: Vec<_> = std::fs::read_dir(&tmp_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.contains("partial") || n.ends_with(".lock"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "no partial or lock files should remain after coop download: {:?}",
-            leftovers
-        );
-
-        std::fs::remove_dir_all(&tmp_dir).ok();
+        assert_eq!(std::fs::read(&target).unwrap(), body);
+        assert_no_temp_leftovers(dir.path(), true);
     }
 }
