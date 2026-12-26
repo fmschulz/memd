@@ -57,12 +57,21 @@ After you applied a lesson, record the result on its case. Use the
 `case:` line in the text list):
 
 ```bash
-memd experience outcome PROBLEM_ID --helped
-memd experience outcome PROBLEM_ID --failed --note "still fails on the login node"
-memd experience outcome PROBLEM_ID --not-applicable
+memd experience outcome PROBLEM_ID --helped --event-id RUN_ID --lesson-id LESSON_ID --case-key CASE_KEY
+memd experience outcome PROBLEM_ID --failed --event-id RUN_ID --lesson-id LESSON_ID --note "still fails on the login node"
+memd experience outcome PROBLEM_ID --not-applicable --event-id RUN_ID --lesson-id LESSON_ID
 ```
 
-Report each reuse once. The counts rank later results and feed `reflect`.
+Choose one result per reuse. Pass the exact `lesson_id` from `find`. Retry a
+lost reply with the same event ID and payload. Give independent cases
+different case keys and keep the same key for repeated trials on one case.
+The counts rank later results and feed `reflect`.
+
+Start with `"visibility": "project"` to test a lesson locally. In the owning
+project, `memd experience promote PROBLEM_ID` shares a current lesson with
+at least two successes on distinct cases and no failures. Withdraw it with
+`memd experience promote PROBLEM_ID --demote --reason TEXT`.
+
 When a case is wrong or obsolete, retire it instead of leaving it to mislead:
 
 ```bash
@@ -104,7 +113,7 @@ cat > case.json <<'JSON'
   "visibility": "shared"
 }
 JSON
-memd experience note case.json
+memd experience note case.json --event-id SUBMISSION_ID
 ```
 
 | Field | Rule |
@@ -150,6 +159,10 @@ be split, instead of one row per record. `find`, corrections, replay, and the
 `memory.md` lesson block work the same on a compact case. If a call stops half
 way, repeat it with the same `--shared-id` (or the same content) and memd
 finishes the stored case.
+
+Keep the same event ID when retrying a note. To replace guidance, use
+`memd experience evolve PROBLEM_ID case.json --event-id UPDATE_ID`.
+Each new evolution ID identifies a separate lesson version.
 
 The output names `problem_id`, `lesson_id`, `evidence`, and `rows_written` (the
 chunk rows this call wrote; 0 on a replay). A case built from a

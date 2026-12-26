@@ -90,7 +90,7 @@ async fn import_bundle_unlocked<S: Store + ?Sized>(
     let ordered = topological_order(&mut pending)?;
     let mut inserted_artifact_ids = Vec::with_capacity(ordered.len());
     for artifact in ordered {
-        // Outcome and retirement events never get a retrieval row.
+        // State events never get a retrieval row.
         let projections = match required_event(&artifact).map(state_envelope)? {
             Some(_) => Vec::new(),
             None => build_task_projections_minimal(&artifact),
@@ -352,6 +352,11 @@ fn causal_reference_ids(event: &ExperienceEvent) -> Vec<&str> {
             refs.extend(lesson_id.as_deref());
             refs
         }
+        ExperienceEvent::Visibility {
+            problem_id,
+            lesson_id,
+            ..
+        } => vec![problem_id, lesson_id],
         ExperienceEvent::OutcomeSync { problem_id, .. }
         | ExperienceEvent::Retire { problem_id, .. }
         | ExperienceEvent::Unretire { problem_id } => vec![problem_id.as_str()],

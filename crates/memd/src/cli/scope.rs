@@ -1676,6 +1676,7 @@ pub(super) mod tests {
         let note = ExperienceCommand::Note {
             file: PathBuf::from("case.json"),
             emit: false,
+            event_id: None,
             shared_id: None,
             compact: false,
             jsonl: false,

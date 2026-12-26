@@ -100,7 +100,9 @@ When you do use it:
    lesson only after a client-run, source-stable check passes.
 5. After you applied a recalled lesson, record how it went with
    `memd experience outcome PROBLEM_ID --helped`, `--failed`, or
-   `--not-applicable`. Retire a wrong or obsolete case with
+   `--not-applicable`. Pass the `--lesson-id` from `find`, a stable `--case-key`
+   for this independent case and one `--event-id` per reuse. Keep the event
+   ID on retries of `outcome`, `note` and `evolve`. Retire a wrong or obsolete case with
    `memd experience retire PROBLEM_ID --reason "..."`.
 6. Attribute only independently verified task outcomes to memories that were
    actually used or harmful; do not train ranking from agent self-reports.

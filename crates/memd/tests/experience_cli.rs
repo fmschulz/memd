@@ -2338,3 +2338,426 @@ fn note_jsonl_stores_a_batch_in_one_run_and_reports_each_bad_line() {
     command.args(["--shared-id", "EXP-9"]);
     failed_output(command, "note --jsonl with --shared-id");
 }
+
+#[test]
+fn event_id_replays_the_original_note_and_evolution_after_later_corrections() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    let file = env.write_case("case.json", &case);
+    let key = ["--event-id", "run:1.A_b-0"];
+    let original = env.note(PROJECT_A, &file, &key);
+    assert_eq!(original["replayed"], false);
+    let id = original["problem_id"].as_str().unwrap();
+    let other = env.note(PROJECT_B, &file, &key);
+    assert_ne!(original["problem_id"], other["problem_id"]);
+
+    case["fix"] = json!("use a local cache");
+    let file = env.write_case("new.json", &case);
+    let evolve = || {
+        let mut command = env.experience(PROJECT_A, &["evolve", id]);
+        command.arg(&file).args(key);
+        successful_json(command, "keyed evolve").0
+    };
+    let first = evolve();
+    assert_eq!(first["replayed"], false);
+    case["fix"] = json!("use a different directory");
+    let last = env.evolve(PROJECT_A, id, &case);
+    let before = store_counts(&env.data_dir);
+    let note = env.note(PROJECT_A, &file, &key);
+    assert_eq!(note["problem_id"], id);
+    assert_eq!(note["lesson_id"], original["lesson_id"]);
+    let retry = evolve();
+    assert_eq!(retry["lesson_id"], first["lesson_id"]);
+    assert_eq!(retry["check_id"], first["check_id"]);
+    for result in [note, retry] {
+        assert_eq!(result["replayed"], true);
+        assert_eq!(result["replay"], true);
+        assert_eq!(result["rows_written"], 0);
+    }
+    assert_eq!(store_counts(&env.data_dir), before);
+    let history = successful_json(env.get(PROJECT_A, id), "get").0;
+    assert_eq!(
+        history["current_lessons"][0]["artifact_id"],
+        last["lesson_id"]
+    );
+    successful_output(
+        env.experience(PROJECT_A, &["retire", id, "--reason", "obsolete"]),
+        "retire",
+    );
+    assert_ne!(env.note(PROJECT_A, &file, &key)["problem_id"], id);
+}
+
+#[test]
+fn event_id_validation_rejects_bad_keys_before_writing() {
+    let env = CliEnv::new();
+    let file = env.write_case("case.json", &example_case());
+    let path = file.to_str().unwrap();
+    let note = env.note(PROJECT_A, &file, &["--event-id", &"x".repeat(128)]);
+    let id = note["problem_id"].as_str().unwrap();
+    let before = store_counts(&env.data_dir);
+    for bad in ["", "a b", "é", "a/b", &"x".repeat(129)] {
+        for args in [
+            vec!["note", path],
+            vec!["evolve", id, path],
+            vec!["outcome", id, "--helped"],
+        ] {
+            let mut command = env.experience(PROJECT_A, &args);
+            command.args(["--event-id", bad]);
+            let error = failed_output(command, "invalid event_id");
+            assert!(String::from_utf8_lossy(&error.stderr).contains("event_id"));
+        }
+    }
+    assert_eq!(store_counts(&env.data_dir), before);
+}
+
+#[test]
+fn event_id_outcomes_bind_to_history_reject_conflicts_and_keep_counterexamples() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    case["visibility"] = json!("project");
+    let note = env.note(PROJECT_A, &env.write_case("case.json", &case), &[]);
+    let id = note["problem_id"].as_str().unwrap();
+    let old = note["lesson_id"].as_str().unwrap();
+    let run = |args: &[&str]| successful_json(env.experience(PROJECT_A, args), "experience").0;
+    let report = [
+        "outcome",
+        id,
+        "--failed",
+        "--note",
+        "disk full",
+        "--case-key",
+        "case1",
+        "--event-id",
+        "retry",
+    ];
+    assert_eq!(run(&report)["replayed"], false);
+    case["fix"] = json!("choose a larger disk");
+    let evolved = env.evolve(PROJECT_A, id, &case);
+    let new = evolved["lesson_id"].as_str().unwrap();
+    let before = store_counts(&env.data_dir);
+    let retry = run(&report);
+    assert_eq!(retry["replayed"], true);
+    assert_eq!(retry["lesson_id"], old);
+    assert_eq!(retry["outcomes"]["failed"], 1);
+    let mut explicit = report.to_vec();
+    explicit.extend(["--lesson-id", old]);
+    assert_eq!(run(&explicit)["replayed"], true);
+    for (index, change) in [(2, "--helped"), (4, "different"), (6, "case2"), (10, new)] {
+        let mut conflict = explicit.clone();
+        conflict[index] = change;
+        let output = failed_output(env.experience(PROJECT_A, &conflict), "conflicting replay");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("conflicting event_id replay"));
+    }
+    for invalid in [id, "nonexistent", note["check_id"].as_str().unwrap()] {
+        failed_output(
+            env.experience(
+                PROJECT_A,
+                &["outcome", id, "--helped", "--lesson-id", invalid],
+            ),
+            "invalid lesson",
+        );
+    }
+    assert_eq!(store_counts(&env.data_dir), before);
+    run(&[
+        "outcome",
+        id,
+        "--helped",
+        "--lesson-id",
+        old,
+        "--case-key",
+        "other",
+    ]);
+    let skipped = [
+        "outcome",
+        id,
+        "--not-applicable",
+        "--event-id",
+        "skip",
+        "--case-key",
+        "another",
+    ];
+    run(&skipped);
+    assert_eq!(run(&skipped)["outcomes"]["not_applicable"], 1);
+    run(&[
+        "outcome",
+        id,
+        "--helped",
+        "--lesson-id",
+        new,
+        "--case-key",
+        "case1",
+    ]);
+    let history = run(&["get", id]);
+    assert_eq!(
+        history["outcomes"],
+        json!({"helped":2,"failed":1,"not_applicable":1})
+    );
+    let events = history["events"].as_array().unwrap();
+    let failure = events
+        .iter()
+        .find(|e| e["experience"]["event_id"] == "retry")
+        .unwrap();
+    assert_eq!(failure["experience"]["note"], "disk full");
+    assert_eq!(failure["experience"]["case_key"], "case1");
+    assert_eq!(failure["experience"]["lesson_id"], old);
+    let review = run(&["reflect", "--min-helped", "1"]);
+    let candidate = &review["promote_candidates"][0];
+    assert_eq!(
+        candidate["outcomes"],
+        json!({"helped":1,"failed":0,"not_applicable":1})
+    );
+    assert_eq!(candidate["distinct_helped_cases"], 1);
+    failed_output(
+        env.experience(PROJECT_A, &["promote", id]),
+        "no pooling across versions",
+    );
+    run(&["outcome", id, "--helped", "--case-key", "other"]);
+    assert_eq!(run(&["promote", id])["lesson_id"], new);
+    let hit = &env.find(PROJECT_B, "uv", &[])["lessons"][0];
+    assert_eq!(hit["visibility"], "shared");
+    assert_eq!(
+        hit["artifact"]["experience"]["replacement"]["visibility"],
+        "shared"
+    );
+    assert_eq!(hit["outcomes"]["helped"], 2);
+}
+
+#[test]
+fn event_id_identical_evolution_cannot_overwrite_a_later_correction_on_retry() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    let file = env.write_case("same.json", &case);
+    let original = env.note(PROJECT_A, &file, &[]);
+    let id = original["problem_id"].as_str().unwrap();
+    let submit = || {
+        successful_json(
+            env.experience(
+                PROJECT_A,
+                &["evolve", id, file.to_str().unwrap(), "--event-id", "update"],
+            ),
+            "evolve",
+        )
+        .0
+    };
+    let first = submit();
+    case["fix"] = json!("use an external directory");
+    let newer = env.evolve(PROJECT_A, id, &case);
+    let retry = submit();
+    assert_eq!(retry["replayed"], true);
+    assert_eq!(retry["lesson_id"], first["lesson_id"]);
+    assert_eq!(
+        env.find(PROJECT_A, "uv", &[])["lessons"][0]["lesson_id"],
+        newer["lesson_id"]
+    );
+}
+
+#[test]
+fn event_id_warm_promotion_uses_independent_cases_and_invalidates_cross_project_recall() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    case["visibility"] = json!("project");
+    let note = env.note(
+        PROJECT_A,
+        &env.write_case("case.json", &case),
+        &["--shared-id", "EXP-19"],
+    );
+    let id = note["problem_id"].as_str().unwrap();
+    let (_guard, pid) = start_worker(&env.data_dir, &env.project_dir);
+    let command = |project: &str, args: &[&str]| {
+        let mut cmd = note_command(&env.data_dir, &env.project_dir, project, "required");
+        cmd.args(args);
+        cmd
+    };
+    let run = |project: &str, args: &[&str]| successful_json(command(project, args), "warm").0;
+    let find = || run(PROJECT_B, &["find", "uv"]);
+    assert_eq!(find()["status"], "abstain");
+    let local = run(PROJECT_A, &["find", "uv"]);
+    assert_eq!(local["lessons"][0]["visibility"], "project");
+    assert_eq!(local["lessons"][0]["lesson_id"], note["lesson_id"]);
+    let report = [
+        "outcome",
+        id,
+        "--helped",
+        "--case-key",
+        "one",
+        "--event-id",
+        "1",
+    ];
+    assert_eq!(run(PROJECT_A, &report)["replayed"], false);
+    let retry = run(PROJECT_A, &report);
+    assert_eq!(retry["replayed"], true);
+    assert_eq!(retry["outcomes"]["helped"], 1);
+    run(PROJECT_A, &["outcome", id, "--helped", "--case-key", "one"]);
+    run(PROJECT_A, &["outcome", id, "--helped"]);
+    failed_output(
+        command(PROJECT_A, &["promote", id]),
+        "only one independent case",
+    );
+    assert_eq!(find()["status"], "abstain");
+    run(PROJECT_A, &["outcome", id, "--helped", "--case-key", "two"]);
+    for extra in [["--min-helped", "5"], ["--min-distinct-cases", "3"]] {
+        failed_output(
+            command(PROJECT_A, &["promote", id, extra[0], extra[1]]),
+            "custom minimum",
+        );
+    }
+    failed_output(command(PROJECT_B, &["promote", id]), "foreign promotion");
+    let promoted = run(PROJECT_A, &["promote", id, "--reason", "checked twice"]);
+    assert_eq!(promoted["distinct_helped_cases"], 2);
+    assert_eq!(promoted["outcomes"]["helped"], 4);
+    let hit = &find()["lessons"][0];
+    assert_eq!(hit["visibility"], "shared");
+    assert_eq!(hit["lesson_id"], note["lesson_id"]);
+    assert_eq!(hit["shared_id"], "EXP-19");
+    assert_eq!(hit["outcomes"]["helped"], 4);
+    assert_eq!(
+        run(PROJECT_B, &["get", id])["current_lessons"][0]["artifact_id"],
+        note["lesson_id"]
+    );
+    assert_eq!(
+        run(PROJECT_B, &["find", "uv", "--project-only"])["status"],
+        "abstain"
+    );
+    let failure = [
+        "outcome",
+        id,
+        "--failed",
+        "--note",
+        "unwritable",
+        "--event-id",
+        "lost",
+    ];
+    run(PROJECT_B, &failure);
+    let demote = ["promote", id, "--demote", "--reason", "regression"];
+    failed_output(command(PROJECT_B, &demote), "foreign demotion");
+    failed_output(command(PROJECT_A, &demote[..3]), "missing reason");
+    failed_output(
+        command(PROJECT_A, &["promote", id, "--demote", "--reason", " "]),
+        "blank reason",
+    );
+    assert_eq!(run(PROJECT_A, &demote)["visibility"], "project");
+    assert_eq!(find()["status"], "abstain");
+    failed_output(command(PROJECT_B, &["get", id]), "private after demotion");
+    run(PROJECT_A, &["outcome", id, "--helped"]);
+    let recovered = run(PROJECT_B, &failure);
+    assert_eq!(recovered["replayed"], true);
+    assert_eq!(
+        recovered["outcomes"]["helped"], 4,
+        "private updates must stay private"
+    );
+    failed_output(command("unrelated", &failure), "foreign private replay");
+    failed_output(
+        command(PROJECT_B, &report),
+        "another project's private event",
+    );
+    failed_output(
+        command(PROJECT_A, &["promote", id]),
+        "failure blocks promotion",
+    );
+    let history = run(PROJECT_A, &["get", id]);
+    assert_eq!(
+        history["current_lessons"][0]["experience"]["visibility"],
+        "project"
+    );
+    assert_eq!(history["outcomes"]["failed"], 1);
+    for text in ["checked twice", "unwritable", "regression"] {
+        assert!(history["events"].to_string().contains(text));
+    }
+    assert_eq!(worker_pid(&env.data_dir, &env.project_dir), pid);
+}
+
+#[test]
+fn event_id_operations_survive_transfer_and_promotion_respects_retirement() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    case["visibility"] = json!("project");
+    let host = Command::new("hostname").output().unwrap();
+    case["applies_when"]["machine"] = json!(String::from_utf8(host.stdout).unwrap().trim());
+    let file = env.write_case("case.json", &case);
+    let note = env.note(PROJECT_A, &file, &[]);
+    let id = note["problem_id"].as_str().unwrap();
+    let call = |op: &str, mut data: Value| {
+        data["tenant_id"] = json!(TENANT);
+        data["project_id"] = json!(PROJECT_A);
+        data["problem_id"] = json!(id);
+        let mut command = base_command(&env.data_dir, &env.project_dir);
+        command.args(["call", op, "--warm", "off", "--json", &data.to_string()]);
+        command
+    };
+    let outcome = json!({"event_id":"reuse", "outcome":"helped", "case_key":"A"});
+    successful_output(call("experience.outcome", outcome.clone()), "outcome");
+    let options = json!({"min_helped":1,"min_distinct_cases":1});
+    let promoted = successful_json(call("experience.promote", options.clone()), "promote").0;
+    assert_eq!(promoted["visibility"], "shared");
+    let digest = |env: &CliEnv| {
+        let mut command = base_command(&env.data_dir, &env.project_dir);
+        command
+            .args([
+                "memory-md",
+                "--tenant-id",
+                TENANT,
+                "--project-id",
+                PROJECT_B,
+                "--project-dir",
+            ])
+            .arg(&env.project_dir)
+            .args(["--output", "memory.md"]);
+        successful_json(command, "memory-md").0["host_lessons"].clone()
+    };
+    let replica = CliEnv::new();
+    let export = || successful_json(env.experience(PROJECT_A, &["export", id]), "export").0;
+    let import = |bundle: &Value| {
+        let mut cmd = replica.experience(PROJECT_A, &["import"]);
+        cmd.arg(replica.write_case("bundle.json", bundle));
+        cmd
+    };
+    let bundle = export();
+    successful_output(import(&bundle), "import");
+    assert_eq!(digest(&replica), 1);
+    let replay = successful_json(
+        replica.experience(
+            PROJECT_A,
+            &[
+                "outcome",
+                id,
+                "--helped",
+                "--event-id",
+                "reuse",
+                "--case-key",
+                "A",
+            ],
+        ),
+        "replay",
+    )
+    .0;
+    assert_eq!(replay["replayed"], true);
+    let mut invalid = bundle.clone();
+    let events = invalid["artifacts"].as_array_mut().unwrap();
+    let mut duplicate = events
+        .iter()
+        .find(|e| e["experience"]["kind"] == "outcome")
+        .unwrap()
+        .clone();
+    duplicate["artifact_id"] = json!("duplicate");
+    events.push(duplicate);
+    failed_output(import(&invalid), "duplicate outcome in bundle");
+    failed_output(
+        call("experience.promote", json!({"demote":true})),
+        "missing reason",
+    );
+    successful_output(
+        call(
+            "experience.promote",
+            json!({"demote":true, "reason":"withdrawn"}),
+        ),
+        "demote",
+    );
+    successful_output(import(&export()), "import demotion");
+    assert_eq!(digest(&replica), 0);
+    assert_eq!(replica.find(PROJECT_B, "uv", &[])["status"], "abstain");
+    successful_output(
+        env.experience(PROJECT_A, &["retire", id, "--reason", "obsolete"]),
+        "retire",
+    );
+    failed_output(call("experience.promote", options), "retired");
+}

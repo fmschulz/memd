@@ -251,6 +251,21 @@ impl Store for MemoryStore {
         Ok(artifacts)
     }
 
+    async fn list_artifacts_by_role(
+        &self,
+        tenant_id: &TenantId,
+        role: &str,
+    ) -> Result<Vec<TaskArtifact>> {
+        let tasks = self.task_artifacts.read().unwrap();
+        Ok(tasks
+            .get(tenant_id.as_str())
+            .into_iter()
+            .flat_map(|tenant| tenant.values())
+            .filter(|a| a.artifact_role.as_deref() == Some(role))
+            .cloned()
+            .collect())
+    }
+
     async fn list_thread_artifacts(
         &self,
         tenant_id: &TenantId,

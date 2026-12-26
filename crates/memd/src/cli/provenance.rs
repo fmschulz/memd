@@ -206,6 +206,7 @@ fn enrich_operation_arguments_with_task(
             | "experience.evolve"
             | "experience.note_batch"
             | "experience.outcome"
+            | "experience.promote"
             | "experience.retire"
     );
     if task_provenance || experience_provenance {

@@ -40,7 +40,7 @@ query-only instruction prefix.
 | Surface | Purpose | Primary CLI commands |
 | --- | --- | --- |
 | Raw memory | Store operational facts and index selected source material for retrieval | `memd add`, `memd search`, `memd get`, `memd stats` |
-| Experience cases | Connect problems, attempts, check receipts, lessons, and corrections; recall lessons by error words, ranked with hybrid search, with their open conditions named; count reuse, retire, and review cases | `memd experience note`, `find`, `get`, `check`, `outcome`, `retire`, `reflect`, `export`, `import` |
+| Experience cases | Record checked repairs, recall lessons by error words, track reuse by version and share lessons that worked across independent cases | `memd experience note`, `evolve`, `find`, `get`, `check`, `outcome`, `promote`, `retire`, `reflect`, `export`, `import` |
 | Agent context | Bounded pre-work context + JSON audit logs | `memd agent-context --output .memd/context.md` |
 | Startup memory | Refresh project `memory.md` with scope, health warnings, and ranked facts filtered against repository documents | `memd memory-md`, `memd eval-memory-md` |
 | Usefulness report | Usage-ledger and store self-diagnosis for growth, learning, retrieval, and warnings | `memd report --strict` |

@@ -30,7 +30,7 @@ use super::{
     write_cli_log, write_rendered, CliAddRenderOptions,
 };
 
-const WARM_WIRE_PROTOCOL: &str = "8";
+const WARM_WIRE_PROTOCOL: &str = "9";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2578,6 +2578,12 @@ mod tests {
         let stale = json!({"memd_version": env!("CARGO_PKG_VERSION"), "warm_wire_protocol": "7"});
         let err = validate_warm_worker_identity(&stale).unwrap_err();
         assert!(warm_worker_needs_replacement(&err));
+
+        // Protocol 8 ignores event IDs, so retrying a write there would double-count.
+        let stale = json!({"memd_version": env!("CARGO_PKG_VERSION"), "warm_wire_protocol": "8"});
+        assert!(warm_worker_needs_replacement(
+            &validate_warm_worker_identity(&stale).unwrap_err()
+        ));
 
         // Current payload (with and without RYW probe stats) validates cleanly.
         let current = warm_worker_identity(

@@ -27,7 +27,11 @@ pub use note::{
     evolve_case, record_case, CaseCheck, CaseFile, CheckMethod, EvolveCaseInput, EvolveOutcome,
     NoteOutcome, MAX_CASE_BYTES,
 };
-pub use outcome::{record_outcome, retire_case, OutcomeRecorded, RetireOutcome};
+pub(crate) use note::{evolve_case_with_id, record_case_with_id};
+pub use outcome::{
+    promote, record_outcome, record_outcome_with_options, retire_case, OutcomeOptions,
+    OutcomeRecorded, Promotion, PromotionOptions, RetireOutcome,
+};
 pub use recall::{
     retrieve_lessons, ApplicableLesson, LessonIndex, LessonQuery, LessonRecall, RecallAbstention,
     SEMANTIC_MIN_SCORE,
@@ -52,6 +56,7 @@ const ROLE_CHECK: &str = "experience_check";
 const ROLE_LESSON: &str = "experience_lesson";
 const ROLE_CORRECTION: &str = "experience_correction";
 const ROLE_OUTCOME: &str = "experience_outcome";
+const ROLE_VISIBILITY: &str = "experience_visibility";
 const ROLE_OUTCOME_SYNC: &str = "experience_outcome_sync";
 const ROLE_RETIREMENT: &str = "experience_retirement";
 const OBSERVED_CHECK_STATUS: &str = "observed";
@@ -98,6 +103,15 @@ pub enum RecordEvent {
     },
 }
 
+/// The operation that committed a keyed lesson, including an evolution
+/// that supplied the first lesson of an open problem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonWrite {
+    Note(String),
+    Evolve(String),
+}
+
 /// Typed payload stored in `TaskArtifact.experience`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -128,13 +142,27 @@ pub enum ExperienceEvent {
     /// One reuse of the case in this store, and how it went.
     Outcome {
         problem_id: String,
-        /// The current lesson when the outcome was recorded, if the case had
-        /// exactly one.
+        /// The version used, or the sole current lesson at write time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lesson_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
+        /// A different project that may confirm its own keyed write after demotion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reporting_project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        case_key: Option<String>,
         outcome: ExperienceOutcomeKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+    },
+    /// Change scope without replacing the lesson or moving its outcomes.
+    Visibility {
+        problem_id: String,
+        lesson_id: String,
+        visibility: LessonVisibility,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Outcome counts that an external exchange reports for the case. The
     /// newest one is the baseline; it stands for no single session.
@@ -431,6 +459,21 @@ impl ExperienceCase {
             .collect()
     }
 
+    fn lesson_heads(&self) -> Vec<TaskArtifact> {
+        if self.lesson_conflicts.is_empty() {
+            return self.current_lessons.clone();
+        }
+        let ids = self.lesson_head_ids();
+        let mut heads = self
+            .events
+            .iter()
+            .filter(|event| ids.contains(event.artifact_id.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        outcome::case_state(&self.events).apply_visibility(&mut heads);
+        heads
+    }
+
     /// True when a current lesson is shared with other projects.
     pub fn is_shared(&self) -> bool {
         self.current_lessons
@@ -448,6 +491,7 @@ impl ExperienceCase {
     /// lesson refers to them. Conflict groups and the resolution state follow
     /// what is left.
     pub fn shared_view(mut self) -> Self {
+        let state = outcome::case_state(&self.events);
         let mut hidden = HashSet::new();
         let mut hidden_checks = HashSet::new();
         let mut kept_checks = HashSet::new();
@@ -455,7 +499,13 @@ impl ExperienceCase {
             let Some(lesson) = artifact.experience.as_ref().and_then(lesson_from_event) else {
                 continue;
             };
-            if lesson.visibility == LessonVisibility::Shared {
+            if state
+                .visibility
+                .get(&artifact.artifact_id)
+                .copied()
+                .unwrap_or(lesson.visibility)
+                == LessonVisibility::Shared
+            {
                 kept_checks.insert(lesson.supporting_check_id.clone());
             } else {
                 hidden.insert(artifact.artifact_id.clone());
@@ -463,8 +513,19 @@ impl ExperienceCase {
             }
         }
         hidden.extend(hidden_checks.difference(&kept_checks).cloned());
-        self.events
-            .retain(|artifact| !hidden.contains(&artifact.artifact_id));
+        self.events.retain(|artifact| {
+            !hidden.contains(&artifact.artifact_id)
+                && match &artifact.experience {
+                    Some(
+                        ExperienceEvent::Outcome {
+                            lesson_id: Some(id),
+                            ..
+                        }
+                        | ExperienceEvent::Visibility { lesson_id: id, .. },
+                    ) => !hidden.contains(id),
+                    _ => true,
+                }
+        });
         self.current_lessons
             .retain(|artifact| !hidden.contains(&artifact.artifact_id));
         for group in &mut self.lesson_conflicts {
@@ -530,7 +591,7 @@ async fn record_unlocked<S: Store + ?Sized>(
             )
             .await
         }
-        RecordEvent::Lesson(lesson) => record_lesson(store, context, lesson).await,
+        RecordEvent::Lesson(lesson) => record_lesson(store, context, lesson, None).await,
         RecordEvent::Correction {
             problem_id,
             supersedes_id,
@@ -543,6 +604,7 @@ async fn record_unlocked<S: Store + ?Sized>(
                 supersedes_id,
                 Vec::new(),
                 replacement,
+                None,
             )
             .await
         }
@@ -747,7 +809,11 @@ pub(crate) fn case_from_events(
         .collect::<Vec<_>>();
     sort_artifacts(&mut events);
     validate_case(&events)?;
-    let (current_lessons, mut lesson_conflicts) = current_lesson_heads(&events)?;
+    let (mut current_lessons, mut lesson_conflicts) = current_lesson_heads(&events)?;
+    // Project visibility onto the read model only. Bundle exports must keep
+    // the original artifact byte-for-byte equivalent across transitions.
+    let state = outcome::case_state(&events);
+    state.apply_visibility(&mut current_lessons);
     let current_ids = current_lessons
         .iter()
         .map(|artifact| artifact.artifact_id.as_str())
@@ -777,8 +843,6 @@ pub(crate) fn case_from_events(
     } else {
         ExperienceResolutionState::Resolved
     };
-    let state = outcome::case_state(&events);
-
     Ok(ExperienceCase {
         problem,
         events,
@@ -893,6 +957,7 @@ async fn record_lesson<S: Store + ?Sized>(
     store: &S,
     context: ExperienceContext,
     lesson: ConditionalLesson,
+    write: Option<LessonWrite>,
 ) -> Result<Written> {
     let problem = validate_lesson(store, &context, &lesson).await?;
     validate_conflict_refs(store, &context, &problem, &lesson).await?;
@@ -912,6 +977,7 @@ async fn record_lesson<S: Store + ?Sized>(
     artifact.what_worked = vec![lesson.guidance.clone()];
     artifact.related_artifact_ids = validation::lesson_related_ids(&lesson);
     artifact.experience = Some(ExperienceEvent::Lesson(lesson));
+    artifact.lesson_write = write;
     write_artifact(store, artifact, true).await
 }
 
@@ -922,6 +988,7 @@ async fn record_correction<S: Store + ?Sized>(
     supersedes_id: String,
     also_supersedes: Vec<String>,
     replacement: ConditionalLesson,
+    write: Option<LessonWrite>,
 ) -> Result<Written> {
     require_text("supersedes_id", &supersedes_id)?;
     if replacement.problem_id != problem_id {
@@ -965,6 +1032,7 @@ async fn record_correction<S: Store + ?Sized>(
         refs.dedup();
         refs
     };
+    artifact.lesson_write = write;
     artifact.experience = Some(ExperienceEvent::Correction {
         problem_id,
         supersedes_id,

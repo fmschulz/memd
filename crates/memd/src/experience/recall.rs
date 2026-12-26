@@ -67,6 +67,10 @@ pub struct LessonQuery {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApplicableLesson {
     pub artifact: TaskArtifact,
+    #[serde(default)]
+    pub lesson_id: String,
+    #[serde(default)]
+    pub visibility: LessonVisibility,
     /// Query words found in the lesson: 2 for each in the symptom terms plus
     /// 1 for each in the guidance.
     pub lexical_score: usize,
@@ -141,7 +145,7 @@ impl LessonIndex {
     pub(crate) fn committed(&self, artifact: &TaskArtifact, links_changed: bool) {
         let mut state = self.0.lock();
         state.generation += 1;
-        if links_changed {
+        if links_changed || artifact.artifact_role.as_deref() == Some(super::ROLE_VISIBILITY) {
             state
                 .scopes
                 .retain(|(tenant, _, _), _| tenant != &artifact.tenant_id);
@@ -208,22 +212,18 @@ impl Current {
 
 impl CurrentCase {
     fn build(case: super::ExperienceCase) -> Result<Self> {
-        let head_ids = case.lesson_head_ids();
         let mut heads = Vec::new();
-        for artifact in &case.events {
-            if !head_ids.contains(artifact.artifact_id.as_str()) {
-                continue;
-            }
-            let lesson = lesson_from_event(required_event(artifact)?)
+        for artifact in case.lesson_heads() {
+            let lesson = lesson_from_event(required_event(&artifact)?)
                 .expect("current lesson head must contain lesson data");
             heads.push(Current {
-                artifact: artifact.clone(),
                 symptoms: lesson
                     .symptom_terms
                     .iter()
                     .flat_map(|term| lexical_tokens(term))
                     .collect(),
                 guidance: lexical_tokens(&lesson.guidance),
+                artifact,
             });
         }
         let failed_attempts = case
@@ -374,6 +374,8 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
                 on_preferred_machine: on_machine(lesson, query.prefer_machine.as_deref()),
                 item: ApplicableLesson {
                     artifact: artifact.clone(),
+                    lesson_id: artifact.artifact_id.clone(),
+                    visibility: lesson.visibility,
                     lexical_score,
                     evidence: lesson.evidence,
                     semantic_score,
@@ -579,6 +581,11 @@ async fn candidate_problems<S: Store + ?Sized>(
     query: &LessonQuery,
 ) -> Result<Arc<[Problem]>> {
     let mut problems = BTreeSet::new();
+    let visibility = if query.include_shared {
+        super::outcome::visibility_changes(store, &query.tenant_id).await?
+    } else {
+        HashMap::new()
+    };
     let project = if query.include_shared {
         None
     } else {
@@ -586,8 +593,13 @@ async fn candidate_problems<S: Store + ?Sized>(
     };
     for artifact in lesson_artifacts(store, &query.tenant_id, project).await? {
         let event = required_event(&artifact)?;
-        let shared = lesson_from_event(event)
-            .is_some_and(|lesson| lesson.visibility == LessonVisibility::Shared);
+        let shared = lesson_from_event(event).is_some_and(|lesson| {
+            visibility
+                .get(&artifact.artifact_id)
+                .copied()
+                .unwrap_or(lesson.visibility)
+                == LessonVisibility::Shared
+        });
         if artifact.project_id == query.project_id || (query.include_shared && shared) {
             if let Some(id) = problem_id(event) {
                 problems.insert(id.to_string());

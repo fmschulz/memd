@@ -315,3 +315,36 @@ async fn an_unfinished_case_with_an_id_is_not_finished_by_a_note_without_one() {
     assert!(!note.replay);
     assert_eq!(experience_tasks(&store).await.len(), 2);
 }
+
+#[tokio::test]
+async fn keyed_note_replay_survives_a_purged_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let submit = || {
+        record_case_with_id(
+            &store,
+            context(T0, None),
+            case("slow boot"),
+            None,
+            true,
+            Some("boot".into()),
+        )
+    };
+    let first = submit().await.unwrap();
+    let ids = store
+        .search_task_projection_chunk_ids(&tenant(), &TaskSearchFilters::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(store.delete(&tenant(), &ids[0]).await.unwrap());
+    assert_eq!(
+        store
+            .metadata()
+            .hard_delete_chunks(&tenant(), &ids)
+            .unwrap(),
+        1
+    );
+    let retry = submit().await.unwrap();
+    assert!(retry.replay);
+    assert_eq!(retry.problem_id, first.problem_id);
+}

@@ -38,6 +38,9 @@ pub enum ExperienceCommand {
         /// and needs no tenant or project.
         #[arg(long)]
         emit: bool,
+        /// Retry a single submission with the same project-scoped ID.
+        #[arg(long, conflicts_with_all = ["emit", "jsonl"])]
+        event_id: Option<String>,
         /// ID of the same case in an external exchange. Stored as provenance;
         /// a second note with the same ID returns the stored case.
         #[arg(long)]
@@ -55,6 +58,9 @@ pub enum ExperienceCommand {
     /// Replace the current lessons of an active problem with a checked fix.
     Evolve {
         problem_id: String,
+        /// Retry this evolution with the same ID, even after later edits.
+        #[arg(long)]
+        event_id: Option<String>,
         /// Case JSON file in the same format as note, or `-` for stdin.
         file: PathBuf,
         /// Only index the replacement lesson for search.
@@ -119,6 +125,28 @@ pub enum ExperienceCommand {
         not_applicable: bool,
         #[arg(long)]
         note: Option<String>,
+        /// Stable ID for retries of this outcome on this problem.
+        #[arg(long)]
+        event_id: Option<String>,
+        /// Exact lesson version used, including a superseded version.
+        #[arg(long)]
+        lesson_id: Option<String>,
+        /// Independent case where the lesson was tried.
+        #[arg(long)]
+        case_key: Option<String>,
+    },
+    /// Share a proven project lesson or restore project-only visibility.
+    Promote {
+        problem_id: String,
+        #[arg(long, default_value_t = 2)]
+        min_helped: u64,
+        #[arg(long, default_value_t = 2)]
+        min_distinct_cases: u64,
+        /// Withdraw a shared lesson. Requires a reason.
+        #[arg(long, requires = "reason")]
+        demote: bool,
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Retire a case, so `find` and `memory.md` stop showing its lessons.
     Retire {
@@ -282,18 +310,21 @@ pub async fn prepare_experience_command(
             file,
             emit: _,
             shared_id,
+            event_id,
             compact,
             jsonl: false,
         } => (
             "experience.note",
             json!({
                 "case": CaseFile::parse(&read_case_bytes(&file)?)?,
+                "event_id": event_id,
                 "shared_id": shared_id,
                 "compact": compact,
             }),
         ),
         ExperienceCommand::Evolve {
             problem_id,
+            event_id,
             file,
             compact,
             shared_id,
@@ -302,6 +333,7 @@ pub async fn prepare_experience_command(
             json!({
                 "problem_id": problem_id,
                 "case": CaseFile::parse_json(&read_case_bytes(&file)?)?,
+                "event_id": event_id,
                 "shared_id": shared_id,
                 "compact": compact,
             }),
@@ -344,6 +376,9 @@ pub async fn prepare_experience_command(
             failed,
             not_applicable,
             note,
+            event_id,
+            lesson_id,
+            case_key,
         } => {
             let outcome = if failed {
                 ExperienceOutcomeKind::Failed
@@ -354,9 +389,21 @@ pub async fn prepare_experience_command(
             };
             (
                 "experience.outcome",
-                json!({"problem_id": problem_id, "outcome": outcome, "note": note}),
+                json!({"problem_id": problem_id, "outcome": outcome, "note": note,
+                    "event_id": event_id, "lesson_id": lesson_id, "case_key": case_key}),
             )
         }
+        ExperienceCommand::Promote {
+            problem_id,
+            min_helped,
+            min_distinct_cases,
+            demote,
+            reason,
+        } => (
+            "experience.promote",
+            json!({"problem_id": problem_id, "min_helped": min_helped,
+                "min_distinct_cases": min_distinct_cases, "demote": demote, "reason": reason}),
+        ),
         ExperienceCommand::Retire {
             problem_id,
             reason,
@@ -441,6 +488,8 @@ struct NoteRequest<C = CaseFile> {
     context: ExperienceContext,
     case: C,
     #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
     shared_id: Option<String>,
     #[serde(default)]
     compact: bool,
@@ -476,8 +525,17 @@ struct OutcomeRequest {
     context: ExperienceContext,
     problem_id: String,
     outcome: ExperienceOutcomeKind,
-    #[serde(default)]
-    note: Option<String>,
+    #[serde(flatten)]
+    options: experience::OutcomeOptions,
+}
+
+#[derive(Deserialize)]
+struct PromoteRequest {
+    #[serde(flatten)]
+    context: ExperienceContext,
+    problem_id: String,
+    #[serde(flatten)]
+    options: experience::PromotionOptions,
 }
 
 #[derive(Deserialize)]
@@ -530,7 +588,7 @@ struct ImportRequest {
 }
 
 pub(super) async fn call<S: Store>(store: &S, tool: &str, arguments: Value) -> Result<Value> {
-    let payload = match tool {
+    let mut payload = match tool {
         "experience.record" => {
             let request: RecordRequest = serde_json::from_value(arguments)?;
             serde_json::to_value(experience::record(store, request.context, request.event).await?)?
@@ -544,12 +602,13 @@ pub(super) async fn call<S: Store>(store: &S, tool: &str, arguments: Value) -> R
         "experience.note" => {
             let request: NoteRequest = serde_json::from_value(arguments)?;
             serde_json::to_value(
-                experience::record_case(
+                experience::record_case_with_id(
                     store,
                     request.context,
                     request.case,
                     request.shared_id.as_deref(),
                     request.compact,
+                    request.event_id,
                 )
                 .await?,
             )?
@@ -557,13 +616,14 @@ pub(super) async fn call<S: Store>(store: &S, tool: &str, arguments: Value) -> R
         "experience.evolve" => {
             let EvolveRequest { problem_id, note } = serde_json::from_value(arguments)?;
             serde_json::to_value(
-                experience::evolve_case(
+                experience::evolve_case_with_id(
                     store,
                     note.context,
                     &problem_id,
                     note.case,
                     note.shared_id.as_deref(),
                     note.compact,
+                    note.event_id,
                 )
                 .await?,
             )?
@@ -612,14 +672,21 @@ pub(super) async fn call<S: Store>(store: &S, tool: &str, arguments: Value) -> R
         "experience.outcome" => {
             let request: OutcomeRequest = serde_json::from_value(arguments)?;
             serde_json::to_value(
-                experience::record_outcome(
+                experience::record_outcome_with_options(
                     store,
                     request.context,
                     &request.problem_id,
                     request.outcome,
-                    request.note,
+                    request.options,
                 )
                 .await?,
+            )?
+        }
+        "experience.promote" => {
+            let request: PromoteRequest = serde_json::from_value(arguments)?;
+            serde_json::to_value(
+                experience::promote(store, request.context, &request.problem_id, request.options)
+                    .await?,
             )?
         }
         "experience.retire" => {
@@ -668,6 +735,10 @@ pub(super) async fn call<S: Store>(store: &S, tool: &str, arguments: Value) -> R
             )))
         }
     };
+    // Retain the v2.0.0 spelling alongside the common write response field.
+    if matches!(tool, "experience.note" | "experience.evolve") {
+        payload["replayed"] = payload["replay"].clone();
+    }
     Ok(json!({"content": [{"type": "text", "text": serde_json::to_string(&payload)?}]}))
 }
 
@@ -738,6 +809,7 @@ mod tests {
             ExperienceCommand::Note {
                 file: PathBuf::from("case.json"),
                 emit: false,
+                event_id: None,
                 shared_id: None,
                 compact: false,
                 jsonl: false,
@@ -748,12 +820,23 @@ mod tests {
                 failed: false,
                 not_applicable: false,
                 note: None,
+                event_id: None,
+                lesson_id: None,
+                case_key: None,
             },
             ExperienceCommand::Evolve {
                 problem_id: "p".to_string(),
+                event_id: None,
                 file: PathBuf::from("case.json"),
                 compact: false,
                 shared_id: None,
+            },
+            ExperienceCommand::Promote {
+                problem_id: "p".to_string(),
+                min_helped: 2,
+                min_distinct_cases: 2,
+                demote: false,
+                reason: None,
             },
             ExperienceCommand::Retire {
                 problem_id: "p".to_string(),

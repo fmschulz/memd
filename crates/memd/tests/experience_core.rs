@@ -710,6 +710,7 @@ mod memory {
             merged.artifacts.push(branch);
         }
 
+        let mut mixed = merged.clone();
         let target = MemoryStore::new();
         import_bundle(&target, &problem.tenant_id, merged)
             .await
@@ -752,6 +753,55 @@ mod memory {
         assert_eq!(case.current_lessons.len(), 1);
         assert_eq!(case.current_lessons[0].artifact_id, evolved.lesson_id);
         assert!(case.is_shared(), "all tied heads were shared");
+
+        // A demotion on an independent branch must also survive a tie.
+        let second = mixed.artifacts.pop().unwrap();
+        let first = MemoryStore::new();
+        import_bundle(&first, &problem.tenant_id, mixed)
+            .await
+            .unwrap();
+        memd::experience::promote(
+            &first,
+            context("project_a", START_MS + 6),
+            &problem.artifact_id,
+            memd::experience::PromotionOptions {
+                demote: true,
+                reason: Some("withdraw".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut mixed = export_bundle(
+            &first,
+            &problem.tenant_id,
+            std::slice::from_ref(&problem.artifact_id),
+        )
+        .await
+        .unwrap();
+        mixed.artifacts.push(second);
+        let target = MemoryStore::new();
+        import_bundle(&target, &problem.tenant_id, mixed)
+            .await
+            .unwrap();
+        let mut input = serde_json::to_value(cargo_case("Merged fix")).unwrap();
+        input.as_object_mut().unwrap().remove("visibility");
+        evolve_case(
+            &target,
+            context("project_a", START_MS),
+            &problem.artifact_id,
+            serde_json::from_value::<memd::experience::EvolveCaseInput>(input).unwrap(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !resolve_case(&target, &problem.tenant_id, &problem.artifact_id)
+                .await
+                .unwrap()
+                .is_shared()
+        );
     }
 
     #[tokio::test]
@@ -2429,6 +2479,58 @@ mod reuse {
                 (offset >= 0).then_some(&json!(expected))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn visibility_private_lessons_do_not_fill_the_host_window() {
+        let store = MemoryStore::new();
+        let machine = json!({"machine":"host"});
+        let shared = note(
+            &store,
+            "project_a",
+            START_MS,
+            case_json("shared", &["cache"], "shared fix", machine.clone()),
+            None,
+        )
+        .await;
+        for i in 0..memd::experience::HOST_LESSON_WINDOW {
+            let mut case = case_json(
+                &format!("private {i}"),
+                &["cache"],
+                "private fix",
+                machine.clone(),
+            );
+            case["visibility"] = json!("project");
+            note(&store, "project_b", START_MS + 1, case, None).await;
+        }
+        let host = recent_host_lessons(&store, &tenant(), "host", &[], 5)
+            .await
+            .unwrap();
+        assert_eq!(host.len(), 1);
+        assert_eq!(host[0].lesson_id, shared.lesson_id);
+    }
+
+    #[tokio::test]
+    async fn visibility_recall_skips_an_unresolvable_private_case_in_another_project() {
+        let store = MemoryStore::new();
+        let mut case = case_json("private", &["cache"], "private fix", json!({}));
+        case["visibility"] = json!("project");
+        let private = note(&store, "project_b", START_MS, case, None).await;
+        let mut duplicate = store
+            .get_task_artifact(&tenant(), &private.problem_id)
+            .await
+            .unwrap()
+            .unwrap();
+        duplicate.artifact_id = "second-problem".to_string();
+        store.add_task_artifact(duplicate, vec![]).await.unwrap();
+        let mut q = query("project_a", "cache");
+        q.include_shared = true;
+        assert!(matches!(
+            retrieve_lessons(&store, q).await.unwrap(),
+            LessonRecall::Abstain {
+                reason: RecallAbstention::NoMatch
+            }
+        ));
     }
 
     #[tokio::test]

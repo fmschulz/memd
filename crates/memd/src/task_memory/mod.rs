@@ -418,6 +418,9 @@ pub struct TaskArtifact {
     /// Optional typed problem-solving experience carried by this artifact.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub experience: Option<crate::experience::ExperienceEvent>,
+    /// Replay key committed atomically with the lesson or correction.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub lesson_write: Option<crate::experience::LessonWrite>,
     #[serde(default, skip_serializing_if = "TaskProvenance::is_empty")]
     pub provenance: TaskProvenance,
     pub timestamp_created: i64,
@@ -494,6 +497,7 @@ impl TaskArtifact {
             digest_key: None,
             source_updated_at_ms: None,
             experience: None,
+            lesson_write: None,
             provenance: TaskProvenance::default(),
             timestamp_created: now_ms,
             timestamp_observed: None,

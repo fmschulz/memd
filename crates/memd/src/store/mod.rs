@@ -351,6 +351,15 @@ pub trait Store: Send + Sync {
         Err(unsupported_store_capability("task artifact listing"))
     }
 
+    /// Find canonical events that have no retrieval projection.
+    async fn list_artifacts_by_role(
+        &self,
+        _tenant_id: &TenantId,
+        _role: &str,
+    ) -> Result<Vec<TaskArtifact>> {
+        Err(unsupported_store_capability("artifact role lookup"))
+    }
+
     /// List canonical task artifacts for a logical thread.
     async fn list_thread_artifacts(
         &self,

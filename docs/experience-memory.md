@@ -69,11 +69,10 @@ optional field (`check.command`, `check.receipt_id`, `failed`, `applies_when`,
 `evidence`, `visibility`) is an error, and the body may not exceed 32 KiB. `--emit` validates the file and prints the canonical JSON without
 opening a store, so it needs no tenant, project, or writable directory.
 `--shared-id ID` stores `agentdash:ID` in the provenance of every record it
-writes. A call is a replay only when it repeats a stored submission. With an
-ID, that is a case that carries the same ID; the content is not compared and a
-different ID always makes a new case. Without an ID, it is a case in the same
-project with the same problem, symptoms, fix, check, and `applies_when`
-(`failed`, `evidence`, and `visibility` are not compared). A replay returns the
+writes. Without `--event-id`, memd looks for the same shared ID in this
+project. If you omit both IDs, it compares the problem, symptoms, fix,
+check and `applies_when` in this project. It ignores `failed`, `evidence`
+and `visibility` in this comparison. A replay returns the
 stored case (`"replay": true`) and writes nothing. The output names
 `problem_id`, `attempt_ids`, `check_id`, `lesson_id`, `evidence`, and
 `rows_written`, the number of chunk rows the store wrote for the call.
@@ -240,13 +239,49 @@ memd experience retire PROBLEM_ID --reason "fixed upstream" --superseded-by REF
 memd experience reflect --human
 ```
 
-`outcome` appends one event to the case. `retire` appends one too, and from
+Use `--event-id ID` on a single `note`, `evolve`, or `outcome` write. Reuse
+the ID if the reply is lost. IDs accept 1 to 128 ASCII letters, digits,
+periods, underscores, colons or hyphens. A note ID identifies an active
+case in the tenant and project. Evolution and outcome IDs each apply to
+one problem. A retry returns the original lesson ID and `replayed: true`.
+The `note` and `evolve` results also retain `replay`. A new evolution ID
+creates a new version even if its text matches the current lesson.
+
+Pass the `lesson_id` from `find` as `--lesson-id` to report on that version
+even after a correction. Omit it to bind to the sole current lesson, if
+there is one. A retry must match the outcome, case key, note and any
+explicit lesson ID. Store a counterexample with `--failed --note TEXT`.
+The note remains in the outcome event in `get`. After demotion, the
+reporting project can still retry its own keyed outcome and recover the
+counts at the time of the write. It cannot read later private outcomes.
+
+Use a stable `--case-key KEY` for each independent problem where the lesson
+was tried. Repeated successes on one key count once toward
+`distinct_helped_cases` in `reflect` and `promote`. Blank or missing case
+keys and synced totals supply no distinct keys.
+
+```bash
+memd experience outcome PROBLEM_ID --helped --lesson-id LESSON_ID --event-id run:1 --case-key task-a
+memd experience outcome PROBLEM_ID --helped --lesson-id LESSON_ID --event-id run:2 --case-key task-b
+memd experience promote PROBLEM_ID --reason "Worked on both tasks"
+memd experience promote PROBLEM_ID --demote --reason "Failed on read-only mounts"
+```
+
+Start with `"visibility": "project"` in the case file to keep a lesson
+private during evaluation. Only the owning project can change visibility.
+Promotion requires one current lesson on an active case, zero failures on
+that version and at least two successes across at least two distinct cases.
+Set positive thresholds with `--min-helped` and `--min-distinct-cases`.
+Demotion requires a reason. Both changes preserve the lesson ID, counts
+and history. Reflection suggests cases for review and never changes visibility.
+
+`outcome` appends one event per reuse. `retire` appends one too, and from
 then on `find`, `Recent Lessons`, and `Host Gotchas` leave the case out. Both
 work on a case of another project when it has a shared lesson, the same rule
 as `get`. Nothing is rewritten or deleted: `get` shows every event, and
 `find --include-retired` still returns a retired lesson with its reason.
 
-A case has two sources of counts. Each `outcome` call in this store counts
+A case has two sources of counts. Each `outcome` event in this store counts
 once. An external exchange can also report counts for the whole fleet through
 a batch envelope (below); the newest such report is the baseline. The
 `outcomes` of a case are the local events plus the baseline. Report a reuse in
@@ -332,9 +367,11 @@ The versioned `memd-experience` bundle preserves canonical artifact IDs,
 timestamps, provenance, attempts, checks, lessons, and corrections. Import
 validates the causal history, scope, envelope, and collisions before writing.
 An exact replay inserts nothing. Search projections are regenerated and may
-have different chunk IDs. The outcome and retirement events of a case travel in
-the bundle and get no row; the retrieval episodes and task outcomes of
-`memd outcome` are not part of it. OMF remains the separate interchange for raw memory chunks.
+have different chunk IDs. Outcome, retirement and visibility events travel in
+the bundle without search rows. Upgrade all readers before writing visibility
+events. Older readers cannot decode the new event kind. The bundle excludes
+retrieval episodes and task outcomes from `memd outcome`. OMF remains the
+separate interchange for raw memory chunks.
 
 Import does not retarget tenants or projects, execute argv, authenticate the
 origin, or promote trust. A storage failure during a multi-artifact import may

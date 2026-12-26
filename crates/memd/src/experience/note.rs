@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use super::recall::{lesson_artifacts, EXHAUSTIVE_LIMIT};
 use super::{
     current_attempt, ensure_project, event_time, get_experience, lesson_from_event,
-    record_correction, record_observed_check_unlocked, record_unlocked, required_event,
-    resolve_case, sort_artifacts, validation, CheckReceipt, ConditionalLesson, ExperienceCase,
-    ExperienceContext, ExperienceEvent, LessonApplicability, LessonEvidence, LessonVisibility,
-    ObservedCheck, RecordEvent, EXPERIENCE_MUTATIONS, TASK_PREFIX,
+    record_correction, record_lesson, record_observed_check_unlocked, record_unlocked,
+    required_event, resolve_case, sort_artifacts, validation, CheckReceipt, ConditionalLesson,
+    ExperienceCase, ExperienceContext, ExperienceEvent, LessonApplicability, LessonEvidence,
+    LessonVisibility, LessonWrite, ObservedCheck, RecordEvent, EXPERIENCE_MUTATIONS, TASK_PREFIX,
 };
 use crate::error::Result;
 use crate::store::Store;
@@ -285,24 +285,39 @@ pub struct NoteOutcome {
 /// a new case, as it did before.
 pub async fn record_case<S: Store + ?Sized>(
     store: &S,
-    mut context: ExperienceContext,
+    context: ExperienceContext,
     case: CaseFile,
     shared_id: Option<&str>,
     compact: bool,
 ) -> Result<NoteOutcome> {
+    record_case_with_id(store, context, case, shared_id, compact, None).await
+}
+
+pub(crate) async fn record_case_with_id<S: Store + ?Sized>(
+    store: &S,
+    mut context: ExperienceContext,
+    case: CaseFile,
+    shared_id: Option<&str>,
+    compact: bool,
+    event_id: Option<String>,
+) -> Result<NoteOutcome> {
     prepare_case(&mut context, &case, shared_id)?;
+    if let Some(id) = &event_id {
+        validation::validate_event_id(id)?;
+    }
 
     let _guard = EXPERIENCE_MUTATIONS.lock().await;
-    if let Some(lesson) = find_replay(store, &context, &case).await? {
+    if let Some(lesson) = find_replay(store, &context, &case, event_id.as_deref()).await? {
         return outcome_for(store, &context, &lesson, true, 0).await;
     }
+    let write = event_id.map(LessonWrite::Note);
     match (case.check.method, case.check.receipt_id.as_deref()) {
         (CheckMethod::Executed, Some(receipt_id)) => {
-            attach_to_receipt(store, context, &case, receipt_id).await
+            attach_to_receipt(store, context, &case, receipt_id, write).await
         }
         _ => {
             let stored = find_unfinished(store, &context, &case).await?;
-            write_case(store, context, &case, compact, stored).await
+            write_case(store, context, &case, compact, stored, write).await
         }
     }
 }
@@ -458,36 +473,75 @@ fn evolution_replay(
             }
         }
     }
-    Some(EvolveOutcome {
+    Some(replayed_evolution(head, lesson))
+}
+
+fn replayed_evolution(head: &TaskArtifact, lesson: &ConditionalLesson) -> EvolveOutcome {
+    EvolveOutcome {
         problem_id: lesson.problem_id.clone(),
         superseded_lesson_ids: Vec::new(),
         appended_attempt_ids: Vec::new(),
-        check_id: check_id.clone(),
+        check_id: lesson.supporting_check_id.clone(),
         lesson_id: head.artifact_id.clone(),
         evidence: lesson.evidence,
         replay: true,
         rows_written: 0,
-    })
+    }
 }
 
 /// Keep the original problem and history, replacing all current guidance with
 /// one lesson. A passing receipt reuses its attempt and check.
 pub async fn evolve_case<S: Store + ?Sized>(
     store: &S,
-    mut context: ExperienceContext,
+    context: ExperienceContext,
     problem_id: &str,
     input: impl Into<EvolveCaseInput>,
     shared_id: Option<&str>,
     compact: bool,
 ) -> Result<EvolveOutcome> {
+    evolve_case_with_id(
+        store,
+        context,
+        problem_id,
+        input.into(),
+        shared_id,
+        compact,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn evolve_case_with_id<S: Store + ?Sized>(
+    store: &S,
+    mut context: ExperienceContext,
+    problem_id: &str,
+    input: EvolveCaseInput,
+    shared_id: Option<&str>,
+    compact: bool,
+    event_id: Option<String>,
+) -> Result<EvolveOutcome> {
     let EvolveCaseInput {
         mut case,
         inherit_visibility,
-    } = input.into();
+    } = input;
     prepare_case(&mut context, &case, shared_id)?;
+    if let Some(id) = &event_id {
+        validation::validate_event_id(id)?;
+    }
     let _guard = EXPERIENCE_MUTATIONS.lock().await;
     let existing = resolve_case(store, &context.tenant_id, problem_id).await?;
     ensure_project(&context.project_id, &existing.problem.project_id)?;
+    let write = event_id.map(LessonWrite::Evolve);
+    if write.is_some() {
+        if let Some(event) = existing
+            .events
+            .iter()
+            .find(|event| event.lesson_write == write)
+        {
+            let lesson = lesson_from_event(required_event(event)?).expect("validated lesson write");
+            return Ok(replayed_evolution(event, lesson));
+        }
+    }
     if existing.retired.is_some() {
         return Err(validation(
             "cannot evolve a retired problem, create a new case or unretire this one first",
@@ -499,9 +553,8 @@ pub async fn evolve_case<S: Store + ?Sized>(
     if inherit_visibility {
         // Tied heads are in lesson_conflicts even when current_lessons is empty.
         let private_head = existing
-            .events
+            .lesson_heads()
             .iter()
-            .filter(|event| head_ids.contains(event.artifact_id.as_str()))
             .filter_map(|event| event.experience.as_ref().and_then(lesson_from_event))
             .any(|lesson| lesson.visibility == LessonVisibility::Project);
         if head_ids.is_empty() || private_head {
@@ -529,7 +582,9 @@ pub async fn evolve_case<S: Store + ?Sized>(
         .iter()
         .filter(|action| recorded.insert(action.as_str()))
         .collect();
-    if actions.is_empty() {
+    // A new key identifies its own version even if the text is unchanged.
+    // A content-only replay would forget the key after a later correction.
+    if write.is_none() && actions.is_empty() {
         if let Some(replay) = evolution_replay(&existing, &case, shared_id.as_deref()) {
             return Ok(replay);
         }
@@ -580,18 +635,11 @@ pub async fn evolve_case<S: Store + ?Sized>(
                 first.clone(),
                 others.to_vec(),
                 replacement,
+                write,
             )
             .await?
         }
-        None => {
-            record_unlocked(
-                store,
-                clock.tick(&context),
-                RecordEvent::Lesson(replacement),
-                true,
-            )
-            .await?
-        }
+        None => record_lesson(store, clock.tick(&context), replacement, write).await?,
     };
     Ok(EvolveOutcome {
         problem_id: problem_id.to_string(),
@@ -752,6 +800,7 @@ async fn write_case<S: Store + ?Sized>(
     case: &CaseFile,
     compact: bool,
     stored: Stored,
+    write: Option<LessonWrite>,
 ) -> Result<NoteOutcome> {
     let mut clock = Clock::new(context.observed_at_ms);
     if let Some(last) = stored
@@ -823,16 +872,16 @@ async fn write_case<S: Store + ?Sized>(
             written.artifact
         }
     };
-    let lesson = record_unlocked(
+    let lesson = record_lesson(
         store,
         clock.tick(&context),
-        RecordEvent::Lesson(lesson_from_case(
+        lesson_from_case(
             case,
             &problem.artifact_id,
             &check.artifact_id,
             LessonEvidence::Observed,
-        )),
-        true,
+        ),
+        write,
     )
     .await?;
     Ok(NoteOutcome {
@@ -866,6 +915,7 @@ async fn attach_to_receipt<S: Store + ?Sized>(
     context: ExperienceContext,
     case: &CaseFile,
     receipt_id: &str,
+    write: Option<LessonWrite>,
 ) -> Result<NoteOutcome> {
     let check = get_experience(store, &context.tenant_id, receipt_id)
         .await?
@@ -882,16 +932,11 @@ async fn attach_to_receipt<S: Store + ?Sized>(
     };
 
     let mut clock = Clock::new(context.observed_at_ms);
-    let lesson = record_unlocked(
+    let lesson = record_lesson(
         store,
         clock.tick(&context),
-        RecordEvent::Lesson(lesson_from_case(
-            case,
-            problem_id,
-            receipt_id,
-            LessonEvidence::Executed,
-        )),
-        true,
+        lesson_from_case(case, problem_id, receipt_id, LessonEvidence::Executed),
+        write,
     )
     .await?;
     outcome_for(store, &context, &lesson.artifact, false, lesson.rows).await
@@ -928,12 +973,44 @@ async fn find_replay<S: Store + ?Sized>(
     store: &S,
     context: &ExperienceContext,
     case: &CaseFile,
+    event_id: Option<&str>,
 ) -> Result<Option<TaskArtifact>> {
-    let mut lessons =
-        lesson_artifacts(store, &context.tenant_id, context.project_id.as_option()).await?;
+    // Note writes always commit a root lesson. Its key must survive even if
+    // the lesson's last search projection is later purged.
+    let mut lessons = if event_id.is_some() {
+        store
+            .list_artifacts_by_role(&context.tenant_id, super::ROLE_LESSON)
+            .await?
+    } else {
+        lesson_artifacts(store, &context.tenant_id, context.project_id.as_option()).await?
+    };
     lessons.retain(|artifact| artifact.project_id == context.project_id);
     // Stable pick when several stored lessons match.
     lessons.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
+
+    if let Some(id) = event_id {
+        let mut shared_match = None;
+        for artifact in lessons {
+            let keyed = matches!(&artifact.lesson_write, Some(LessonWrite::Note(key)) if key == id);
+            if !keyed
+                && (context.provenance.uri.is_none()
+                    || artifact.provenance.uri != context.provenance.uri)
+            {
+                continue;
+            }
+            let events = store
+                .list_task_artifacts(&context.tenant_id, &artifact.task_id)
+                .await?;
+            if super::outcome::case_state(&events).retired.is_some() {
+                continue;
+            }
+            if keyed {
+                return Ok(Some(artifact));
+            }
+            shared_match.get_or_insert(artifact);
+        }
+        return Ok(shared_match);
+    }
 
     if let Some(uri) = context.provenance.uri.as_deref() {
         return Ok(lessons

@@ -554,6 +554,19 @@ impl SqliteMetadataStore {
         Ok(artifacts)
     }
 
+    pub(crate) fn list_artifacts_by_role(
+        &self,
+        tenant_id: &TenantId,
+        role: &str,
+    ) -> Result<Vec<TaskArtifact>> {
+        let conn = self.pool.get();
+        let mut stmt = conn.prepare_cached(
+            "SELECT canonical_json FROM task_artifacts WHERE tenant_id = ?1 AND artifact_role = ?2",
+        )?;
+        let rows = stmt.query_map([tenant_id.as_str(), role], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     /// Count the canonical task artifacts of one logical task.
     pub fn count_task_artifacts(&self, tenant_id: &TenantId, task_id: &str) -> Result<usize> {
         let conn = self.pool.get();

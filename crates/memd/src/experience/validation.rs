@@ -14,6 +14,30 @@ pub(crate) fn validation(message: impl Into<String>) -> MemdError {
     MemdError::ValidationError(message.into())
 }
 
+pub(super) fn validate_event_id(id: &str) -> Result<()> {
+    if !(1..=128).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        return Err(validation("event_id must match [A-Za-z0-9_.:-]{1,128}"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_visibility_reason(
+    visibility: super::LessonVisibility,
+    reason: Option<&str>,
+) -> Result<()> {
+    match reason {
+        Some(text) => require_text("reason", text),
+        None if visibility == super::LessonVisibility::Project => {
+            Err(validation("demotion requires a reason"))
+        }
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn require_text(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(validation(format!("{field} must not be empty")));
@@ -168,6 +192,7 @@ pub(crate) fn problem_id(event: &ExperienceEvent) -> Option<&str> {
         ExperienceEvent::Attempt { problem_id, .. }
         | ExperienceEvent::Correction { problem_id, .. }
         | ExperienceEvent::Outcome { problem_id, .. }
+        | ExperienceEvent::Visibility { problem_id, .. }
         | ExperienceEvent::OutcomeSync { problem_id, .. }
         | ExperienceEvent::Retire { problem_id, .. }
         | ExperienceEvent::Unretire { problem_id } => Some(problem_id),
@@ -281,6 +306,7 @@ pub(crate) fn validate_case(artifacts: &[TaskArtifact]) -> Result<()> {
     }
     current_attempt(artifacts)?;
 
+    let mut outcome_ids = HashSet::new();
     let by_id = artifacts
         .iter()
         .map(|artifact| (artifact.artifact_id.as_str(), artifact))
@@ -341,22 +367,41 @@ pub(crate) fn validate_case(artifacts: &[TaskArtifact]) -> Result<()> {
                     }
                 }
             }
-            ExperienceEvent::Outcome { lesson_id, .. } => {
-                if let Some(lesson_id) = lesson_id {
-                    let target = ensure_ref(&by_id, lesson_id, "lesson", artifact)?;
-                    if lesson_from_event(required_event(target)?).is_none() {
-                        return Err(validation(format!(
-                            "outcome '{}' targets a non-lesson artifact",
-                            artifact.artifact_id
-                        )));
-                    }
+            ExperienceEvent::Outcome {
+                lesson_id,
+                event_id,
+                ..
+            } => {
+                if event_id.as_ref().is_some_and(|id| !outcome_ids.insert(id)) {
+                    return Err(validation("duplicate outcome event_id in case"));
                 }
+                if let Some(id) = lesson_id {
+                    validate_lesson_target(&by_id, id, artifact)?;
+                }
+            }
+            ExperienceEvent::Visibility { lesson_id, .. } => {
+                validate_lesson_target(&by_id, lesson_id, artifact)?
             }
             // The loop above checked that these name the problem of the case.
             ExperienceEvent::OutcomeSync { .. }
             | ExperienceEvent::Retire { .. }
             | ExperienceEvent::Unretire { .. } => {}
         }
+    }
+    Ok(())
+}
+
+fn validate_lesson_target(
+    by_id: &HashMap<&str, &TaskArtifact>,
+    id: &str,
+    artifact: &TaskArtifact,
+) -> Result<()> {
+    let target = ensure_ref(by_id, id, "lesson", artifact)?;
+    if lesson_from_event(required_event(target)?).is_none() {
+        return Err(validation(format!(
+            "event '{}' targets a non-lesson artifact",
+            artifact.artifact_id
+        )));
     }
     Ok(())
 }
@@ -416,6 +461,14 @@ fn ensure_ref<'a>(
 
 pub(crate) fn validate_artifact_shape(artifact: &TaskArtifact) -> Result<()> {
     let event = required_event(artifact)?;
+    if let Some(super::LessonWrite::Note(id) | super::LessonWrite::Evolve(id)) =
+        &artifact.lesson_write
+    {
+        validate_event_id(id)?;
+        if lesson_from_event(event).is_none() {
+            return Err(validation("lesson_write requires a lesson or correction"));
+        }
+    }
     let (expected_kind, expected_role, expected_status, expected_reply, expected_relation) =
         match event {
             ExperienceEvent::Problem {
@@ -495,12 +548,20 @@ pub(crate) fn validate_artifact_shape(artifact: &TaskArtifact) -> Result<()> {
                 )
             }
             ExperienceEvent::Outcome { problem_id, .. }
+            | ExperienceEvent::Visibility { problem_id, .. }
             | ExperienceEvent::OutcomeSync { problem_id, .. }
             | ExperienceEvent::Retire { problem_id, .. }
             | ExperienceEvent::Unretire { problem_id } => {
                 require_text("problem_id", problem_id)?;
-                if let ExperienceEvent::Retire { reason, .. } = event {
-                    require_text("reason", reason)?;
+                match event {
+                    ExperienceEvent::Retire { reason, .. } => require_text("reason", reason)?,
+                    ExperienceEvent::Outcome {
+                        event_id: Some(id), ..
+                    } => validate_event_id(id)?,
+                    ExperienceEvent::Visibility {
+                        visibility, reason, ..
+                    } => validate_visibility_reason(*visibility, reason.as_deref())?,
+                    _ => {}
                 }
                 let envelope = state_envelope(event).expect("arm matched a state event");
                 (
@@ -563,6 +624,7 @@ pub(crate) fn validate_artifact_shape(artifact: &TaskArtifact) -> Result<()> {
             ids
         }
         ExperienceEvent::Outcome { .. }
+        | ExperienceEvent::Visibility { .. }
         | ExperienceEvent::OutcomeSync { .. }
         | ExperienceEvent::Retire { .. }
         | ExperienceEvent::Unretire { .. } => state_related_ids(event),

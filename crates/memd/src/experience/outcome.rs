@@ -1,19 +1,34 @@
-//! Outcome counts and retirement of a case.
+//! Outcome counts, visibility and retirement of a case.
 //!
-//! Both are append-only events in the task of the case. They get no retrieval
-//! row, so they never appear in search results. A case from another project
-//! accepts them when it has a shared lesson, the same rule as reading it.
+//! State events are append-only and never get a retrieval row.
 
-use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
+use super::validation::{validate_event_id, validate_visibility_reason};
 use super::{
-    apply_context, event_time, require_text, resolve_case, validation, ExperienceCase,
-    ExperienceContext, ExperienceEvent, ExperienceOutcomeKind, OutcomeCounts, Retirement,
-    EXPERIENCE_MUTATIONS, ROLE_OUTCOME, ROLE_OUTCOME_SYNC, ROLE_RETIREMENT,
+    apply_context, ensure_project, event_time, lesson_from_event, require_text, resolve_case,
+    validation, ExperienceCase, ExperienceContext, ExperienceEvent, ExperienceOutcomeKind,
+    LessonVisibility, OutcomeCounts, Retirement, EXPERIENCE_MUTATIONS, ROLE_OUTCOME,
+    ROLE_OUTCOME_SYNC, ROLE_RETIREMENT, ROLE_VISIBILITY,
 };
 use crate::error::Result;
 use crate::store::Store;
 use crate::task_memory::{ArtifactKind, TaskArtifact};
+use crate::types::TenantId;
+
+/// Filter indexed lessons before the host window and case cache are filled.
+/// The resolved case checks visibility again before returning any guidance.
+pub(super) async fn visibility_changes<S: Store + ?Sized>(
+    store: &S,
+    tenant: &TenantId,
+) -> Result<HashMap<String, LessonVisibility>> {
+    let changes = store
+        .list_artifacts_by_role(tenant, ROLE_VISIBILITY)
+        .await?;
+    Ok(case_state(&changes).visibility)
+}
 
 /// Outcome counts and retirement of a case, read from its events.
 pub(super) struct CaseState {
@@ -21,10 +36,28 @@ pub(super) struct CaseState {
     pub(super) synced: Option<OutcomeCounts>,
     /// Outcomes recorded in this store.
     local: OutcomeCounts,
+    pub(super) visibility: HashMap<String, LessonVisibility>,
     pub(super) retired: Option<Retirement>,
 }
 
 impl CaseState {
+    pub(super) fn apply_visibility(&self, heads: &mut [TaskArtifact]) {
+        for head in heads {
+            if let Some(visibility) = self.visibility.get(&head.artifact_id) {
+                match head.experience.as_mut() {
+                    Some(
+                        ExperienceEvent::Lesson(lesson)
+                        | ExperienceEvent::Correction {
+                            replacement: lesson,
+                            ..
+                        },
+                    ) => lesson.visibility = *visibility,
+                    _ => unreachable!("validated lesson head"),
+                }
+            }
+        }
+    }
+
     /// All local outcomes plus the synced baseline.
     pub(super) fn total(&self) -> OutcomeCounts {
         let synced = self.synced.unwrap_or_default();
@@ -52,6 +85,7 @@ pub(super) fn case_state<'a>(events: impl IntoIterator<Item = &'a TaskArtifact>)
     let mut state = CaseState {
         synced: None,
         local: OutcomeCounts::default(),
+        visibility: HashMap::new(),
         retired: None,
     };
     for artifact in ordered {
@@ -63,6 +97,13 @@ pub(super) fn case_state<'a>(events: impl IntoIterator<Item = &'a TaskArtifact>)
                     ExperienceOutcomeKind::NotApplicable => &mut state.local.not_applicable,
                 };
                 *count = count.saturating_add(1);
+            }
+            Some(ExperienceEvent::Visibility {
+                lesson_id,
+                visibility,
+                ..
+            }) => {
+                state.visibility.insert(lesson_id.clone(), *visibility);
             }
             Some(ExperienceEvent::OutcomeSync { counts, .. }) => state.synced = Some(*counts),
             Some(ExperienceEvent::Retire {
@@ -84,6 +125,23 @@ pub(super) fn case_state<'a>(events: impl IntoIterator<Item = &'a TaskArtifact>)
 }
 
 impl ExperienceCase {
+    /// Only a success tied to this version and a concrete case can show transfer.
+    pub fn distinct_helped_cases(&self, lesson_id: &str) -> u64 {
+        self.events
+            .iter()
+            .filter_map(|event| match &event.experience {
+                Some(ExperienceEvent::Outcome {
+                    outcome: ExperienceOutcomeKind::Helped,
+                    lesson_id: Some(id),
+                    case_key: Some(key),
+                    ..
+                }) if id == lesson_id && !key.trim().is_empty() => Some(key.trim()),
+                _ => None,
+            })
+            .collect::<HashSet<_>>()
+            .len() as u64
+    }
+
     /// Reuse attributable to the current lessons. Untargeted events use store
     /// creation time because observation times can be supplied by the caller.
     pub(super) fn current_outcomes(&self) -> OutcomeCounts {
@@ -129,6 +187,16 @@ pub struct OutcomeRecorded {
     pub lesson_id: Option<String>,
     pub outcome: ExperienceOutcomeKind,
     pub outcomes: OutcomeCounts,
+    pub replayed: bool,
+}
+
+/// Optional metadata for an individual reuse.
+#[derive(Debug, Default, Deserialize)]
+pub struct OutcomeOptions {
+    pub event_id: Option<String>,
+    pub lesson_id: Option<String>,
+    pub case_key: Option<String>,
+    pub note: Option<String>,
 }
 
 /// What [`retire_case`] stored, or found already stored.
@@ -149,15 +217,114 @@ pub async fn record_outcome<S: Store + ?Sized>(
     outcome: ExperienceOutcomeKind,
     note: Option<String>,
 ) -> Result<OutcomeRecorded> {
+    record_outcome_with_options(
+        store,
+        context,
+        problem_id,
+        outcome,
+        OutcomeOptions {
+            note,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Resolve a retry before inferring a target. The head may have changed
+/// between the original commit and its lost acknowledgement.
+pub async fn record_outcome_with_options<S: Store + ?Sized>(
+    store: &S,
+    context: ExperienceContext,
+    problem_id: &str,
+    outcome: ExperienceOutcomeKind,
+    options: OutcomeOptions,
+) -> Result<OutcomeRecorded> {
+    let OutcomeOptions {
+        event_id,
+        lesson_id,
+        case_key,
+        note,
+    } = options;
+    if let Some(id) = &event_id {
+        validate_event_id(id)?;
+    }
+    let _guard = EXPERIENCE_MUTATIONS.lock().await;
+    let case = resolve_case(store, &context.tenant_id, problem_id).await?;
+    let owner = case.problem.project_id == context.project_id;
+    let reachable = owner || case.is_shared();
+    if let Some(id) = &event_id {
+        for event in &case.events {
+            let Some(ExperienceEvent::Outcome {
+                event_id: Some(stored_id),
+                reporting_project,
+                lesson_id: target,
+                outcome: result,
+                case_key: key,
+                note: text,
+                ..
+            }) = &event.experience
+            else {
+                continue;
+            };
+            if stored_id != id {
+                continue;
+            }
+            if !reachable
+                && (reporting_project.is_none()
+                    || reporting_project.as_deref() != context.project_id.as_option())
+            {
+                return Err(validation("experience belongs to another project"));
+            }
+            if *result != outcome
+                || *key != case_key
+                || *text != note
+                || (lesson_id.is_some() && *target != lesson_id)
+            {
+                return Err(validation("conflicting event_id replay"));
+            }
+            return Ok(OutcomeRecorded {
+                problem_id: problem_id.to_string(),
+                lesson_id: target.clone(),
+                outcome,
+                // A demoted lesson's later outcomes are private. Reconstruct
+                // the receipt as it stood when this reporter had access.
+                outcomes: if reachable {
+                    case.outcomes
+                } else {
+                    case_state(case.events.iter().filter(|e| {
+                        (e.timestamp_created, &e.artifact_id)
+                            <= (event.timestamp_created, &event.artifact_id)
+                    }))
+                    .total()
+                },
+                replayed: true,
+            });
+        }
+    }
+    if !reachable {
+        return Err(validation("experience belongs to another project"));
+    }
     if let Some(note) = &note {
         require_text("note", note)?;
     }
-    let _guard = EXPERIENCE_MUTATIONS.lock().await;
-    let case = reachable_case(store, &context, problem_id).await?;
-    let lesson_id = match case.current_lessons.as_slice() {
+    if let Some(id) = &lesson_id {
+        if !case.events.iter().any(|event| {
+            event.artifact_id == *id
+                && event
+                    .experience
+                    .as_ref()
+                    .and_then(lesson_from_event)
+                    .is_some()
+        }) {
+            return Err(validation(
+                "lesson_id must refer to a lesson of this problem",
+            ));
+        }
+    }
+    let lesson_id = lesson_id.or_else(|| match case.current_lessons.as_slice() {
         [lesson] => Some(lesson.artifact_id.clone()),
         _ => None,
-    };
+    });
     write_state_event(
         store,
         &context,
@@ -165,6 +332,13 @@ pub async fn record_outcome<S: Store + ?Sized>(
         ExperienceEvent::Outcome {
             problem_id: problem_id.to_string(),
             lesson_id: lesson_id.clone(),
+            reporting_project: if event_id.is_some() && !owner {
+                context.project_id.as_option().map(str::to_owned)
+            } else {
+                None
+            },
+            event_id,
+            case_key,
             outcome,
             note,
         },
@@ -178,6 +352,109 @@ pub async fn record_outcome<S: Store + ?Sized>(
         lesson_id,
         outcome,
         outcomes,
+        replayed: false,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct PromotionOptions {
+    pub min_helped: u64,
+    pub min_distinct_cases: u64,
+    pub demote: bool,
+    pub reason: Option<String>,
+}
+
+impl Default for PromotionOptions {
+    fn default() -> Self {
+        Self {
+            min_helped: 2,
+            min_distinct_cases: 2,
+            demote: false,
+            reason: None,
+        }
+    }
+}
+
+/// The unchanged lesson version and its evidence at the time of transition.
+#[derive(Debug, Serialize)]
+pub struct Promotion {
+    pub problem_id: String,
+    pub lesson_id: String,
+    pub visibility: LessonVisibility,
+    pub outcomes: OutcomeCounts,
+    pub distinct_helped_cases: u64,
+}
+
+/// Change visibility only for an unambiguous lesson in the owning project.
+pub async fn promote<S: Store + ?Sized>(
+    store: &S,
+    context: ExperienceContext,
+    problem_id: &str,
+    options: PromotionOptions,
+) -> Result<Promotion> {
+    let visibility = if options.demote {
+        LessonVisibility::Project
+    } else {
+        LessonVisibility::Shared
+    };
+    validate_visibility_reason(visibility, options.reason.as_deref())?;
+    let _guard = EXPERIENCE_MUTATIONS.lock().await;
+    let case = resolve_case(store, &context.tenant_id, problem_id).await?;
+    ensure_project(&context.project_id, &case.problem.project_id)?;
+    let ([head], []) = (
+        case.current_lessons.as_slice(),
+        case.lesson_conflicts.as_slice(),
+    ) else {
+        return Err(validation(
+            "visibility changes require one unambiguous current lesson",
+        ));
+    };
+    if !options.demote && case.retired.is_some() {
+        return Err(validation("cannot promote a retired case"));
+    }
+    if case.is_shared() != options.demote {
+        return Err(validation("lesson already has the requested visibility"));
+    }
+    let outcomes = case.current_outcomes();
+    let distinct_helped_cases = case.distinct_helped_cases(&head.artifact_id);
+    if !options.demote {
+        if outcomes.failed != 0 {
+            return Err(validation("cannot promote a lesson with failed outcomes"));
+        }
+        if options.min_helped == 0 || options.min_distinct_cases == 0 {
+            return Err(validation("promotion thresholds must be positive"));
+        }
+        if outcomes.helped < options.min_helped
+            || distinct_helped_cases < options.min_distinct_cases
+        {
+            return Err(validation(format!(
+                "insufficient evidence: helped {} (need {}), distinct_helped_cases {} (need {})",
+                outcomes.helped,
+                options.min_helped,
+                distinct_helped_cases,
+                options.min_distinct_cases
+            )));
+        }
+    }
+    write_state_event(
+        store,
+        &context,
+        &case,
+        ExperienceEvent::Visibility {
+            problem_id: problem_id.to_owned(),
+            lesson_id: head.artifact_id.clone(),
+            visibility,
+            reason: options.reason,
+        },
+    )
+    .await?;
+    Ok(Promotion {
+        problem_id: problem_id.to_owned(),
+        lesson_id: head.artifact_id.clone(),
+        visibility,
+        outcomes,
+        distinct_helped_cases,
     })
 }
 
@@ -307,14 +584,20 @@ pub(super) struct StateEnvelope {
     pub(super) relation: &'static str,
 }
 
-/// The envelope of an outcome, sync, retire or unretire event; `None` for
-/// every other event.
+/// The envelope of a state event.
 pub(super) fn state_envelope(event: &ExperienceEvent) -> Option<StateEnvelope> {
     let (role, status, relation) = match event {
         ExperienceEvent::Outcome { outcome, .. } => {
             (ROLE_OUTCOME, outcome.as_str(), "reports_outcome")
         }
         ExperienceEvent::OutcomeSync { .. } => (ROLE_OUTCOME_SYNC, "synced", "syncs_outcomes"),
+        ExperienceEvent::Visibility { visibility, .. } => {
+            let status = match visibility {
+                LessonVisibility::Project => "project",
+                LessonVisibility::Shared => "shared",
+            };
+            (ROLE_VISIBILITY, status, "changes_visibility")
+        }
         ExperienceEvent::Retire { .. } => (ROLE_RETIREMENT, "retired", "retires_problem"),
         ExperienceEvent::Unretire { .. } => (ROLE_RETIREMENT, "active", "unretires_problem"),
         _ => return None,
@@ -326,8 +609,7 @@ pub(super) fn state_envelope(event: &ExperienceEvent) -> Option<StateEnvelope> {
     })
 }
 
-/// Artifacts a state event refers to: its problem, and the lesson of an
-/// outcome.
+/// The problem and any specific lesson targeted by this event.
 pub(super) fn state_related_ids(event: &ExperienceEvent) -> Vec<String> {
     match event {
         ExperienceEvent::Outcome {
@@ -339,6 +621,11 @@ pub(super) fn state_related_ids(event: &ExperienceEvent) -> Vec<String> {
             ids.extend(lesson_id.clone());
             ids
         }
+        ExperienceEvent::Visibility {
+            problem_id,
+            lesson_id,
+            ..
+        } => vec![problem_id.clone(), lesson_id.clone()],
         ExperienceEvent::OutcomeSync { problem_id, .. }
         | ExperienceEvent::Retire { problem_id, .. }
         | ExperienceEvent::Unretire { problem_id } => vec![problem_id.clone()],

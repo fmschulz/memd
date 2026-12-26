@@ -47,6 +47,7 @@ pub struct ReflectCase {
     pub machine: Option<String>,
     pub evidence: LessonEvidence,
     pub outcomes: OutcomeCounts,
+    pub distinct_helped_cases: u64,
     /// Active cases with the same tool and machine and similar symptoms,
     /// this one included.
     pub cluster_size: usize,
@@ -153,6 +154,7 @@ pub async fn reflect<S: Store + ?Sized>(store: &S, query: ReflectQuery) -> Resul
                 machine: lesson.applicability.machine.clone(),
                 evidence: lesson.evidence,
                 outcomes: case.current_outcomes(),
+                distinct_helped_cases: case.distinct_helped_cases(&artifact.artifact_id),
                 cluster_size: 1,
                 similar_problem_ids: Vec::new(),
             },

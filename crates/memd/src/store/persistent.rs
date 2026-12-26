@@ -1764,6 +1764,14 @@ impl Store for PersistentStore {
         self.metadata.count_task_artifacts(tenant_id, task_id)
     }
 
+    async fn list_artifacts_by_role(
+        &self,
+        tenant_id: &TenantId,
+        role: &str,
+    ) -> Result<Vec<TaskArtifact>> {
+        self.metadata.list_artifacts_by_role(tenant_id, role)
+    }
+
     async fn list_thread_artifacts(
         &self,
         tenant_id: &TenantId,

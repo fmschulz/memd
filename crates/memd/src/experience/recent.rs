@@ -252,6 +252,7 @@ pub async fn recent_host_lessons_at<S: Store + ?Sized>(
         return Ok(Vec::new());
     }
     const HOST_SCAN_LIMIT: usize = HOST_LESSON_WINDOW * 20;
+    let visibility = super::outcome::visibility_changes(store, tenant_id).await?;
     let mut found: HashMap<String, TaskArtifact> = HashMap::new();
     for role in [ROLE_LESSON, ROLE_CORRECTION] {
         let filters = TaskSearchFilters {
@@ -271,7 +272,11 @@ pub async fn recent_host_lessons_at<S: Store + ?Sized>(
                 .as_ref()
                 .and_then(lesson_from_event)
                 .is_some_and(|lesson| {
-                    lesson.visibility == LessonVisibility::Shared
+                    visibility
+                        .get(&artifact.artifact_id)
+                        .copied()
+                        .unwrap_or(lesson.visibility)
+                        == LessonVisibility::Shared
                         && !exclude_problem_ids.contains(&lesson.problem_id)
                         && lesson
                             .applicability
@@ -333,11 +338,18 @@ pub async fn recent_host_lessons_at<S: Store + ?Sized>(
         let Some(case) = &cases[&lesson.problem_id] else {
             continue;
         };
-        let current = case
+        let Some(lesson) = case
             .current_lessons
             .iter()
-            .any(|current| current.artifact_id == artifact.artifact_id);
-        if case.retired.is_some() || !case.lesson_conflicts.is_empty() || !current {
+            .find(|current| current.artifact_id == artifact.artifact_id)
+            .and_then(|current| current.experience.as_ref().and_then(lesson_from_event))
+        else {
+            continue;
+        };
+        if case.retired.is_some()
+            || !case.lesson_conflicts.is_empty()
+            || lesson.visibility != LessonVisibility::Shared
+        {
             continue;
         }
         // Use the earlier of event time and store creation time so old imported
