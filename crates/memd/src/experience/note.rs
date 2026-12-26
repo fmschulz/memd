@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::recall::{lesson_artifacts, EXHAUSTIVE_LIMIT};
 use super::{
@@ -243,6 +244,100 @@ pub struct NoteOutcome {
     pub rows_written: usize,
 }
 
+/// An evolution keeps the original problem and skips repeated failures.
+/// A receipt also replaces the submitted check. Bind the full typed input
+/// to the key before those details are lost. CaseFile uses a sorted map.
+pub(super) struct KeyedWrite {
+    key: LessonWrite,
+    case_sha256: String,
+}
+
+impl KeyedWrite {
+    fn new(key: LessonWrite, case: &CaseFile, shared_id: Option<&str>) -> Result<Self> {
+        let input = serde_json::to_vec(&(case, shared_id))?;
+        Ok(Self {
+            key,
+            case_sha256: format!("{:x}", Sha256::digest(input)),
+        })
+    }
+
+    pub(super) fn apply(self, artifact: &mut TaskArtifact) {
+        artifact.lesson_write = Some(self.key);
+        artifact.parameters = Some(serde_json::json!({"case_sha256": self.case_sha256}));
+    }
+
+    fn validate_replay(
+        &self,
+        artifact: &TaskArtifact,
+        events: &[TaskArtifact],
+        case: &CaseFile,
+        context: &ExperienceContext,
+    ) -> Result<()> {
+        let lesson = lesson_from_event(required_event(artifact)?)
+            .ok_or_else(|| validation("stored artifact is not a lesson"))?;
+        let requested = context
+            .provenance
+            .uri
+            .as_deref()
+            .and_then(|uri| uri.strip_prefix(SHARED_ID_PREFIX));
+        let inherits_id = matches!(self.key, LessonWrite::Evolve(_)) && requested.is_none();
+        let same_input = match artifact
+            .parameters
+            .as_ref()
+            .and_then(|p| p.get("case_sha256"))
+        {
+            Some(hash) => hash == &self.case_sha256,
+            None => matches_recorded_input(artifact, events, case),
+        };
+        if !same_input
+            || (!inherits_id && shared_id_of(artifact).as_deref() != requested)
+            || !matches_checked_lesson(events, lesson, case)
+        {
+            return Err(validation("conflicting event_id replay"));
+        }
+        Ok(())
+    }
+}
+
+/// For keys stored without a fingerprint, compare the inputs retained in
+/// history. A note on a receipt reuses that receipt's problem and attempts.
+fn matches_recorded_input(
+    artifact: &TaskArtifact,
+    events: &[TaskArtifact],
+    case: &CaseFile,
+) -> bool {
+    let evolution = matches!(artifact.lesson_write, Some(LessonWrite::Evolve(_)));
+    if !evolution && case.check.receipt_id.is_some() {
+        return true;
+    }
+    let mut attempts = events
+        .iter()
+        .filter_map(|event| match &event.experience {
+            Some(ExperienceEvent::Attempt {
+                ordinal, action, ..
+            }) if event_time(event) < event_time(artifact) => Some((*ordinal, action)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if evolution {
+        // History cannot distinguish a repeated failure from an omitted one.
+        return case
+            .failed
+            .iter()
+            .all(|failed| attempts.iter().any(|(_, action)| *action == failed));
+    }
+    attempts.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    let same_problem = events.iter().any(|event| {
+        matches!(&event.experience, Some(ExperienceEvent::Problem { description, .. })
+            if *description == case.problem)
+    });
+    same_problem
+        && attempts
+            .into_iter()
+            .map(|(_, action)| action)
+            .eq(case.failed.iter().chain([&case.fix]))
+}
+
 /// Store a case file as problem, attempts, check, and lesson.
 ///
 /// Every input is validated before the first write, and the mutation lock is
@@ -307,10 +402,12 @@ pub(crate) async fn record_case_with_id<S: Store + ?Sized>(
     }
 
     let _guard = EXPERIENCE_MUTATIONS.lock().await;
-    if let Some(lesson) = find_replay(store, &context, &case, event_id.as_deref()).await? {
+    let write = event_id
+        .map(|id| KeyedWrite::new(LessonWrite::Note(id), &case, shared_id))
+        .transpose()?;
+    if let Some(lesson) = find_replay(store, &context, &case, write.as_ref()).await? {
         return outcome_for(store, &context, &lesson, true, 0).await;
     }
-    let write = event_id.map(LessonWrite::Note);
     match (case.check.method, case.check.receipt_id.as_deref()) {
         (CheckMethod::Executed, Some(receipt_id)) => {
             attach_to_receipt(store, context, &case, receipt_id, write).await
@@ -450,30 +547,33 @@ fn evolution_replay(
         return None;
     };
     let lesson = lesson_from_event(head.experience.as_ref()?)?;
-    let check_id = &lesson.supporting_check_id;
     if !existing.lesson_conflicts.is_empty()
         || shared_id_of(head).as_deref() != shared_id
-        || *lesson != lesson_from_case(case, &lesson.problem_id, check_id, lesson.evidence)
+        || !matches_checked_lesson(&existing.events, lesson, case)
     {
         return None;
     }
-    match &case.check.receipt_id {
-        Some(id) if id != check_id => return None,
-        Some(_) => {}
-        None => {
-            let check = existing
-                .events
-                .iter()
-                .find(|event| event.artifact_id == *check_id)?;
-            let ExperienceEvent::ObservedCheck(observed) = check.experience.as_ref()? else {
-                return None;
-            };
-            if observed.result != case.check.result || observed.command != case.check.command {
-                return None;
-            }
-        }
-    }
     Some(replayed_evolution(head, lesson))
+}
+
+fn matches_checked_lesson(
+    events: &[TaskArtifact],
+    lesson: &ConditionalLesson,
+    case: &CaseFile,
+) -> bool {
+    let check_id = &lesson.supporting_check_id;
+    if *lesson != lesson_from_case(case, &lesson.problem_id, check_id, lesson.evidence) {
+        return false;
+    }
+    if let Some(id) = &case.check.receipt_id {
+        return lesson.evidence == LessonEvidence::Executed && id == check_id;
+    }
+    let check = events.iter().find(|event| event.artifact_id == *check_id);
+    matches!(
+        check.and_then(|event| event.experience.as_ref()),
+        Some(ExperienceEvent::ObservedCheck(observed))
+            if observed.result == case.check.result && observed.command == case.check.command
+    )
 }
 
 fn replayed_evolution(head: &TaskArtifact, lesson: &ConditionalLesson) -> EvolveOutcome {
@@ -531,15 +631,25 @@ pub(crate) async fn evolve_case_with_id<S: Store + ?Sized>(
     let _guard = EXPERIENCE_MUTATIONS.lock().await;
     let existing = resolve_case(store, &context.tenant_id, problem_id).await?;
     ensure_project(&context.project_id, &existing.problem.project_id)?;
-    let write = event_id.map(LessonWrite::Evolve);
-    if write.is_some() {
-        if let Some(event) = existing
+    let key = event_id.map(LessonWrite::Evolve);
+    if let Some(key) = &key {
+        let mut replay = None;
+        for event in existing
             .events
             .iter()
-            .find(|event| event.lesson_write == write)
+            .filter(|event| event.lesson_write.as_ref() == Some(key))
         {
             let lesson = lesson_from_event(required_event(event)?).expect("validated lesson write");
-            return Ok(replayed_evolution(event, lesson));
+            // Later corrections and promotions must not change an inherited scope.
+            if inherit_visibility {
+                case.visibility = lesson.visibility;
+            }
+            let write = KeyedWrite::new(key.clone(), &case, shared_id)?;
+            write.validate_replay(event, &existing.events, &case, &context)?;
+            replay.get_or_insert_with(|| replayed_evolution(event, lesson));
+        }
+        if let Some(replay) = replay {
+            return Ok(replay);
         }
     }
     if existing.retired.is_some() {
@@ -548,7 +658,6 @@ pub(crate) async fn evolve_case_with_id<S: Store + ?Sized>(
         ));
     }
 
-    let shared_id = evolve_shared_id(store, &existing, &context).await?;
     let head_ids = existing.lesson_head_ids();
     if inherit_visibility {
         // Tied heads are in lesson_conflicts even when current_lessons is empty.
@@ -561,6 +670,11 @@ pub(crate) async fn evolve_case_with_id<S: Store + ?Sized>(
             case.visibility = LessonVisibility::Project;
         }
     }
+
+    let write = key
+        .map(|key| KeyedWrite::new(key, &case, shared_id))
+        .transpose()?;
+    let shared_id = evolve_shared_id(store, &existing, &context).await?;
 
     // resolve_case already verified the project and attempt chain of every
     // event. Reject a foreign or unusable receipt before appending anything.
@@ -800,7 +914,7 @@ async fn write_case<S: Store + ?Sized>(
     case: &CaseFile,
     compact: bool,
     stored: Stored,
-    write: Option<LessonWrite>,
+    write: Option<KeyedWrite>,
 ) -> Result<NoteOutcome> {
     let mut clock = Clock::new(context.observed_at_ms);
     if let Some(last) = stored
@@ -915,7 +1029,7 @@ async fn attach_to_receipt<S: Store + ?Sized>(
     context: ExperienceContext,
     case: &CaseFile,
     receipt_id: &str,
-    write: Option<LessonWrite>,
+    write: Option<KeyedWrite>,
 ) -> Result<NoteOutcome> {
     let check = get_experience(store, &context.tenant_id, receipt_id)
         .await?
@@ -973,11 +1087,11 @@ async fn find_replay<S: Store + ?Sized>(
     store: &S,
     context: &ExperienceContext,
     case: &CaseFile,
-    event_id: Option<&str>,
+    write: Option<&KeyedWrite>,
 ) -> Result<Option<TaskArtifact>> {
     // Note writes always commit a root lesson. Its key must survive even if
     // the lesson's last search projection is later purged.
-    let mut lessons = if event_id.is_some() {
+    let mut lessons = if write.is_some() {
         store
             .list_artifacts_by_role(&context.tenant_id, super::ROLE_LESSON)
             .await?
@@ -988,12 +1102,15 @@ async fn find_replay<S: Store + ?Sized>(
     // Stable pick when several stored lessons match.
     lessons.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
 
-    if let Some(id) = event_id {
+    if let Some(write) = write {
+        let mut active = None;
+        let mut retired = None;
         let mut shared_match = None;
         for artifact in lessons {
-            let keyed = matches!(&artifact.lesson_write, Some(LessonWrite::Note(key)) if key == id);
+            let keyed = artifact.lesson_write.as_ref() == Some(&write.key);
             if !keyed
-                && (context.provenance.uri.is_none()
+                && (shared_match.is_some()
+                    || context.provenance.uri.is_none()
                     || artifact.provenance.uri != context.provenance.uri)
             {
                 continue;
@@ -1001,15 +1118,36 @@ async fn find_replay<S: Store + ?Sized>(
             let events = store
                 .list_task_artifacts(&context.tenant_id, &artifact.task_id)
                 .await?;
-            if super::outcome::case_state(&events).retired.is_some() {
-                continue;
+            let is_retired = super::outcome::case_state(&events).retired.is_some();
+            if !keyed {
+                if !is_retired {
+                    shared_match = Some((artifact, events));
+                }
+            } else if is_retired {
+                // An active binding takes precedence over older retired ones.
+                // Otherwise every retired binding must agree before a new write.
+                let checked = write.validate_replay(&artifact, &events, case, context);
+                if retired.is_none() || checked.is_err() {
+                    retired = Some(checked.map(|()| artifact));
+                }
+            } else {
+                write.validate_replay(&artifact, &events, case, context)?;
+                active.get_or_insert(artifact);
             }
-            if keyed {
-                return Ok(Some(artifact));
-            }
-            shared_match.get_or_insert(artifact);
         }
-        return Ok(shared_match);
+        if active.is_some() {
+            return Ok(active);
+        }
+        let retired = retired.transpose()?;
+        if case.check.receipt_id.is_some() && retired.is_some() {
+            // The receipt cannot move to a new problem.
+            return Ok(retired);
+        }
+        if let Some((artifact, events)) = shared_match {
+            write.validate_replay(&artifact, &events, case, context)?;
+            return Ok(Some(artifact));
+        }
+        return Ok(None);
     }
 
     if let Some(uri) = context.provenance.uri.as_deref() {

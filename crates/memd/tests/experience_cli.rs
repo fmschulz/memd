@@ -1875,6 +1875,22 @@ fn note_with_a_receipt_attaches_an_executed_lesson_and_without_one_downgrades() 
     assert_eq!(other_rec["replay"], false);
     assert_eq!(other_rec["check_id"], artifact_id(&second_check));
 
+    // A receipt identifies the check, but a keyed write also binds the
+    // submitted check result, which the receipt itself does not contain.
+    let key = ["--event-id", "receipt-note"];
+    let keyed = run_req_note(&file, &key, "keyed note with receipt");
+    let retry = run_req_note(&file, &key, "retry keyed note with receipt");
+    assert_eq!(retry["lesson_id"], keyed["lesson_id"]);
+    assert_eq!(retry["rows_written"], 0);
+    let mut changed = executed.clone();
+    changed["check"]["result"] = json!("cargo build passed");
+    let changed_file = env.write_case("changed-result.json", &changed);
+    for conflict in [changed_file, other_receipt_file] {
+        let mut cmd = experience_command(data_dir, project_dir, THREAD_ORIGIN, "required");
+        cmd.arg("note").arg(conflict).args(key);
+        assert_event_id_conflict(cmd);
+    }
+
     for bad in ["missing-receipt", problem_id.as_str()] {
         let mut broken = executed.clone();
         broken["check"]["receipt_id"] = json!(bad);
@@ -1894,6 +1910,15 @@ fn note_with_a_receipt_attaches_an_executed_lesson_and_without_one_downgrades() 
     let unverified_file = env.write_case("unverified.json", &unverified);
     let downgraded = run_req_note(&unverified_file, &[], "note executed without receipt");
     assert_eq!(downgraded["evidence"], "observed");
+
+    let mut retire = experience_command(data_dir, project_dir, THREAD_ORIGIN, "required");
+    retire.args(["retire", &problem_id, "--reason", "obsolete"]);
+    successful_output(retire, "retire receipt's problem");
+    let before = store_counts(data_dir);
+    let retired = run_req_note(&file, &key, "retry receipt on a retired case");
+    assert_eq!(retired["lesson_id"], keyed["lesson_id"]);
+    assert_eq!(retired["replay"], true);
+    assert_eq!(store_counts(data_dir), before);
 }
 
 #[test]
@@ -2343,12 +2368,12 @@ fn note_jsonl_stores_a_batch_in_one_run_and_reports_each_bad_line() {
 fn event_id_replays_the_original_note_and_evolution_after_later_corrections() {
     let env = CliEnv::new();
     let mut case = example_case();
-    let file = env.write_case("case.json", &case);
+    let original_file = env.write_case("case.json", &case);
     let key = ["--event-id", "run:1.A_b-0"];
-    let original = env.note(PROJECT_A, &file, &key);
+    let original = env.note(PROJECT_A, &original_file, &key);
     assert_eq!(original["replayed"], false);
     let id = original["problem_id"].as_str().unwrap();
-    let other = env.note(PROJECT_B, &file, &key);
+    let other = env.note(PROJECT_B, &original_file, &key);
     assert_ne!(original["problem_id"], other["problem_id"]);
 
     case["fix"] = json!("use a local cache");
@@ -2363,7 +2388,7 @@ fn event_id_replays_the_original_note_and_evolution_after_later_corrections() {
     case["fix"] = json!("use a different directory");
     let last = env.evolve(PROJECT_A, id, &case);
     let before = store_counts(&env.data_dir);
-    let note = env.note(PROJECT_A, &file, &key);
+    let note = env.note(PROJECT_A, &original_file, &key);
     assert_eq!(note["problem_id"], id);
     assert_eq!(note["lesson_id"], original["lesson_id"]);
     let retry = evolve();
@@ -2384,7 +2409,94 @@ fn event_id_replays_the_original_note_and_evolution_after_later_corrections() {
         env.experience(PROJECT_A, &["retire", id, "--reason", "obsolete"]),
         "retire",
     );
-    assert_ne!(env.note(PROJECT_A, &file, &key)["problem_id"], id);
+    assert_ne!(env.note(PROJECT_A, &original_file, &key)["problem_id"], id);
+}
+
+fn assert_event_id_conflict(command: Command) {
+    let output = failed_output(command, "conflicting replay");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("validation error: conflicting event_id replay"),
+        "{error}"
+    );
+}
+
+#[test]
+fn event_id_note_rejects_changed_content_even_after_retirement() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    let file = env.write_case("case.json", &case);
+    let key = ["--event-id", "note-1"];
+    let original = env.note(PROJECT_A, &file, &key);
+    let id = original["problem_id"].as_str().unwrap();
+    case["problem"] = json!("A different case in the same project");
+    let changed = env.write_case("changed.json", &case);
+    let check_conflict = || {
+        let before = store_counts(&env.data_dir);
+        let mut command = env.experience(PROJECT_A, &["note"]);
+        command.arg(&changed).args(key);
+        assert_event_id_conflict(command);
+        assert_eq!(store_counts(&env.data_dir), before);
+    };
+    check_conflict();
+    successful_output(
+        env.experience(PROJECT_A, &["retire", id, "--reason", "obsolete"]),
+        "retire",
+    );
+    check_conflict();
+}
+
+#[test]
+fn event_id_note_cannot_replay_different_content_via_shared_id() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    let file = env.write_case("case.json", &case);
+    let original = env.note(PROJECT_A, &file, &["--shared-id", "EXP-17"]);
+    let key = ["--shared-id", "EXP-17", "--event-id", "retry"];
+    let before = store_counts(&env.data_dir);
+    assert_eq!(
+        env.note(PROJECT_A, &file, &key)["lesson_id"],
+        original["lesson_id"]
+    );
+    case["fix"] = json!("different fix");
+    let mut command = env.experience(PROJECT_A, &["note"]);
+    command.arg(env.write_case("changed.json", &case)).args(key);
+    assert_event_id_conflict(command);
+    assert_eq!(store_counts(&env.data_dir), before);
+}
+
+#[test]
+fn event_id_evolve_checks_the_original_inherited_visibility_and_shared_id() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    case["visibility"] = json!("project");
+    let file = env.write_case("private.json", &case);
+    let note = env.note(PROJECT_A, &file, &["--shared-id", "EXP-17"]);
+    let id = note["problem_id"].as_str().unwrap();
+    let evolve = |payload: &Value| {
+        let file = env.write_case("replacement.json", payload);
+        let mut command = env.experience(PROJECT_A, &["evolve", id]);
+        command.arg(file).args(["--event-id", "evolve-1"]);
+        command
+    };
+    case.as_object_mut().unwrap().remove("visibility");
+    case["fix"] = json!("Use a local cache");
+    let first = successful_json(evolve(&case), "inherit project visibility").0;
+    let mut shared = case.clone();
+    shared["visibility"] = json!("shared");
+    env.evolve(PROJECT_A, id, &shared);
+    let before = store_counts(&env.data_dir);
+    let retry = successful_json(evolve(&case), "replay private version").0;
+    assert_eq!(retry["lesson_id"], first["lesson_id"]);
+    assert_eq!(retry["replay"], true);
+    assert_eq!(retry["rows_written"], 0);
+    assert_event_id_conflict(evolve(&shared));
+    let mut changed_id = evolve(&case);
+    changed_id.args(["--shared-id", "EXP-18"]);
+    assert_event_id_conflict(changed_id);
+    case["check"]["command"] = json!("uv sync");
+    assert_event_id_conflict(evolve(&case));
+    assert_eq!(store_counts(&env.data_dir), before);
 }
 
 #[test]

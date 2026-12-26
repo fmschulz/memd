@@ -957,7 +957,7 @@ async fn record_lesson<S: Store + ?Sized>(
     store: &S,
     context: ExperienceContext,
     lesson: ConditionalLesson,
-    write: Option<LessonWrite>,
+    write: Option<note::KeyedWrite>,
 ) -> Result<Written> {
     let problem = validate_lesson(store, &context, &lesson).await?;
     validate_conflict_refs(store, &context, &problem, &lesson).await?;
@@ -977,7 +977,9 @@ async fn record_lesson<S: Store + ?Sized>(
     artifact.what_worked = vec![lesson.guidance.clone()];
     artifact.related_artifact_ids = validation::lesson_related_ids(&lesson);
     artifact.experience = Some(ExperienceEvent::Lesson(lesson));
-    artifact.lesson_write = write;
+    if let Some(write) = write {
+        write.apply(&mut artifact);
+    }
     write_artifact(store, artifact, true).await
 }
 
@@ -988,7 +990,7 @@ async fn record_correction<S: Store + ?Sized>(
     supersedes_id: String,
     also_supersedes: Vec<String>,
     replacement: ConditionalLesson,
-    write: Option<LessonWrite>,
+    write: Option<note::KeyedWrite>,
 ) -> Result<Written> {
     require_text("supersedes_id", &supersedes_id)?;
     if replacement.problem_id != problem_id {
@@ -1032,7 +1034,9 @@ async fn record_correction<S: Store + ?Sized>(
         refs.dedup();
         refs
     };
-    artifact.lesson_write = write;
+    if let Some(write) = write {
+        write.apply(&mut artifact);
+    }
     artifact.experience = Some(ExperienceEvent::Correction {
         problem_id,
         supersedes_id,

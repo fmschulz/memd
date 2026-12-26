@@ -244,8 +244,17 @@ the ID if the reply is lost. IDs accept 1 to 128 ASCII letters, digits,
 periods, underscores, colons or hyphens. A note ID identifies an active
 case in the tenant and project. Evolution and outcome IDs each apply to
 one problem. A retry returns the original lesson ID and `replayed: true`.
-The `note` and `evolve` results also retain `replay`. A new evolution ID
-creates a new version even if its text matches the current lesson.
+
+For `note` and `evolve`, retry with the same case and `--shared-id`.
+A match returns `replay: true` and `rows_written: 0`, even after a later
+correction. If you omit `visibility` on an evolution, the retry uses the
+scope of that evolution. You can change `--compact` on a retry.
+A different payload fails with `conflicting event_id replay` and writes
+nothing. If only retired notes have that ID, the same check applies.
+Repeating an identical note after retirement creates a new active case
+unless the note cites a receipt. A receipt stays with its problem, so
+the retry returns the stored lesson. A new evolution ID creates a new
+version even if its text matches the current lesson.
 
 Pass the `lesson_id` from `find` as `--lesson-id` to report on that version
 even after a correction. Omit it to bind to the sole current lesson, if

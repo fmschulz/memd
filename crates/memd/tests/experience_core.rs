@@ -1304,6 +1304,135 @@ mod memory {
         assert!(error.to_string().contains("targets stale ancestor"));
     }
 
+    // Exercise keyed writes through the operation interface on an in-memory store.
+    async fn keyed_write(
+        store: &MemoryStore,
+        operation: &str,
+        arguments: &serde_json::Value,
+    ) -> memd::error::Result<serde_json::Value> {
+        use memd::cli::{run_cli, CliCommand, WarmMode};
+
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let command = CliCommand::Call {
+            tool: operation.into(),
+            json: Some(arguments.to_string()),
+            input: None,
+            output: Some(output.path().into()),
+            warm: WarmMode::Off,
+        };
+        Box::pin(run_cli(store, None, command)).await?;
+        Ok(serde_json::from_reader(output.as_file()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn event_id_note_requires_the_original_payload() {
+        check_event_id_payload("experience.note").await;
+    }
+
+    #[tokio::test]
+    async fn event_id_evolve_requires_the_original_payload() {
+        check_event_id_payload("experience.evolve").await;
+    }
+
+    #[tokio::test]
+    async fn event_id_note_checks_all_imported_cases_with_the_key() {
+        use memd::experience::LessonWrite;
+        use serde_json::json;
+
+        let source = MemoryStore::new();
+        let target = MemoryStore::new();
+        let ctx = context("project_a", START_MS);
+        // Two independent writers can export different cases with the same
+        // project key. Neither should win because of artifact sort order.
+        let note = |fix: &str| record_case(&source, ctx.clone(), cargo_case(fix), None, true);
+        let first = note("Use a mirror").await.unwrap();
+        let second = note("Pin the registry").await.unwrap();
+        let ids = [first.problem_id, second.problem_id];
+        let mut bundle = export_bundle(&source, &ctx.tenant_id, &ids).await.unwrap();
+        for artifact in &mut bundle.artifacts {
+            // A stored key without a case fingerprint.
+            if matches!(artifact.experience, Some(ExperienceEvent::Lesson(_))) {
+                artifact.lesson_write = Some(LessonWrite::Note("imported".into()));
+            }
+        }
+        import_bundle(&target, &ctx.tenant_id, bundle)
+            .await
+            .unwrap();
+        let mut request = json!({
+            "tenant_id": ctx.tenant_id, "project_id": ctx.project_id,
+            "event_id": "imported",
+        });
+        for fix in ["Use a mirror", "Pin the registry"] {
+            request["case"] = json!(cargo_case(fix));
+            let error = keyed_write(&target, "experience.note", &request)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("conflicting event_id replay"));
+        }
+        retire_case(&target, ctx, &ids[0], "obsolete".into(), None)
+            .await
+            .unwrap();
+        let active = keyed_write(&target, "experience.note", &request)
+            .await
+            .unwrap();
+        assert_eq!(active["replay"], true);
+        assert_eq!(active["lesson_id"], second.lesson_id);
+    }
+
+    async fn check_event_id_payload(operation: &str) {
+        use serde_json::json;
+
+        let store = MemoryStore::new();
+        let ctx = context("project_a", START_MS);
+        let mut request = json!({
+            "tenant_id": ctx.tenant_id, "project_id": ctx.project_id,
+            "event_id": "write-1", "shared_id": "EXP-10",
+            "case": cargo_case("Use a mirror"),
+        });
+        if operation == "experience.evolve" {
+            let root = record_case(&store, ctx.clone(), cargo_case("Try again"), None, true)
+                .await
+                .unwrap();
+            request["problem_id"] = json!(root.problem_id);
+            // The replacement can restate the problem and repeat old failures.
+            request["case"]["problem"] = json!("The registry is offline");
+            request["case"]["failed"] = json!(["retry the build", "clear cache"]);
+        }
+        let first = keyed_write(&store, operation, &request).await.unwrap();
+        let problem = first["problem_id"].as_str().unwrap();
+        let before = resolve_case(&store, &ctx.tenant_id, problem).await.unwrap();
+        request["compact"] = json!(true);
+        let retry = keyed_write(&store, operation, &request).await.unwrap();
+        assert_eq!(retry["lesson_id"], first["lesson_id"]);
+        assert_eq!(retry["replay"], true);
+        assert_eq!(retry["rows_written"], 0);
+
+        for (path, value) in [
+            ("/case/fix", json!("Pin the registry")),
+            ("/case/problem", json!("Another problem")),
+            ("/case/symptoms", json!(["offline"])),
+            ("/case/check/result", json!("A second build passed")),
+            ("/case/check/method", json!("executed")),
+            ("/case/applies_when", json!({"tool": "cargo"})),
+            ("/case/visibility", json!("project")),
+            ("/case/failed", json!([])),
+            ("/case/evidence", json!(["build.log"])),
+            ("/shared_id", json!("EXP-11")),
+        ] {
+            let mut changed = request.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            let error = keyed_write(&store, operation, &changed).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("validation error: conflicting event_id replay"),
+                "{operation} {path}: {error}"
+            );
+        }
+        let after = resolve_case(&store, &ctx.tenant_id, problem).await.unwrap();
+        assert_eq!(before.events, after.events);
+    }
+
     #[tokio::test]
     async fn evolve_appends_only_new_failures_and_a_checked_fix_after_the_last_event() {
         let dir = tempfile::tempdir().unwrap();
