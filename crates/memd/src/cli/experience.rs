@@ -52,13 +52,25 @@ pub enum ExperienceCommand {
         #[arg(long, conflicts_with_all = ["emit", "shared_id"])]
         jsonl: bool,
     },
+    /// Replace the current lessons of an active problem with a checked fix.
+    Evolve {
+        problem_id: String,
+        /// Case JSON file in the same format as note, or `-` for stdin.
+        file: PathBuf,
+        /// Only index the replacement lesson for search.
+        #[arg(long)]
+        compact: bool,
+        /// External case ID to store as provenance.
+        #[arg(long)]
+        shared_id: Option<String>,
+    },
     /// Read a problem and its attempts, checks, and current lessons.
     ///
     /// A case from another project is readable when it has a shared lesson.
     Get { problem_id: String },
     /// Find current lessons that share words with an error description.
     ///
-    /// The hybrid search score of the store ranks the matches.
+    /// Search relevance and recorded reuse outcomes rank the matches.
     ///
     /// Lessons that other projects share are included unless `--project-only`.
     /// A lesson for another `--machine`, `--tool` or `--version` is left out.
@@ -66,7 +78,7 @@ pub enum ExperienceCommand {
     Find {
         query: String,
         /// Keep only lessons for this machine or for any machine. Without it,
-        /// lessons of the calling machine rank first and none is left out.
+        /// the calling machine breaks ranking ties unless strict filtering applies.
         #[arg(long)]
         machine: Option<String>,
         #[arg(long)]
@@ -85,6 +97,9 @@ pub enum ExperienceCommand {
         /// Also return lessons of retired cases.
         #[arg(long)]
         include_retired: bool,
+        /// Hide cases where twice the failure count exceeds the success count.
+        #[arg(long)]
+        exclude_failing: bool,
         /// Print a short text list instead of JSON.
         #[arg(long)]
         human: bool,
@@ -154,7 +169,6 @@ pub enum ExperienceCommand {
 }
 
 impl ExperienceCommand {
-    /// True for commands that only read the store.
     /// True for the commands that store the first fact of a project: a flagless
     /// run of one creates the project scope (`memd experience note --emit`
     /// only prints and stores nothing).
@@ -162,6 +176,7 @@ impl ExperienceCommand {
         matches!(self, Self::Record { .. } | Self::Note { emit: false, .. })
     }
 
+    /// True for commands that only read the store.
     pub(super) fn reads_only(&self) -> bool {
         matches!(
             self,
@@ -192,7 +207,7 @@ pub fn emit_case_if_requested(cmd: &CliCommand) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let case = read_case(file)?;
+    let case = CaseFile::parse(&read_case_bytes(file)?)?;
     super::render::write_rendered(
         output.as_deref(),
         &(serde_json::to_string_pretty(&case)? + "\n"),
@@ -200,9 +215,9 @@ pub fn emit_case_if_requested(cmd: &CliCommand) -> Result<bool> {
     Ok(true)
 }
 
-/// Read and validate a case file. `-` reads stdin. Reading stops one byte past
+/// Read a case file. `-` reads stdin. Reading stops one byte past
 /// the limit, so an oversized file is rejected without loading all of it.
-fn read_case(file: &Path) -> Result<CaseFile> {
+fn read_case_bytes(file: &Path) -> Result<Vec<u8>> {
     let limit = experience::MAX_CASE_BYTES as u64 + 1;
     let mut bytes = Vec::new();
     if file == Path::new("-") {
@@ -215,7 +230,7 @@ fn read_case(file: &Path) -> Result<CaseFile> {
             .take(limit)
             .read_to_end(&mut bytes)?;
     }
-    CaseFile::parse(&bytes)
+    Ok(bytes)
 }
 
 /// Read a JSON Lines file of cases. `-` reads stdin. Each line is checked
@@ -272,7 +287,21 @@ pub async fn prepare_experience_command(
         } => (
             "experience.note",
             json!({
-                "case": read_case(&file)?,
+                "case": CaseFile::parse(&read_case_bytes(&file)?)?,
+                "shared_id": shared_id,
+                "compact": compact,
+            }),
+        ),
+        ExperienceCommand::Evolve {
+            problem_id,
+            file,
+            compact,
+            shared_id,
+        } => (
+            "experience.evolve",
+            json!({
+                "problem_id": problem_id,
+                "case": CaseFile::parse_json(&read_case_bytes(&file)?)?,
                 "shared_id": shared_id,
                 "compact": compact,
             }),
@@ -289,6 +318,7 @@ pub async fn prepare_experience_command(
             limit,
             strict,
             include_retired,
+            exclude_failing,
             human,
         } => (
             "experience.find",
@@ -304,6 +334,7 @@ pub async fn prepare_experience_command(
                 "limit": limit,
                 "strict": strict,
                 "include_retired": include_retired,
+                "exclude_failing": exclude_failing,
                 "human": human,
             }),
         ),
@@ -405,14 +436,21 @@ struct RecordRequest {
 }
 
 #[derive(Deserialize)]
-struct NoteRequest {
+struct NoteRequest<C = CaseFile> {
     #[serde(flatten)]
     context: ExperienceContext,
-    case: CaseFile,
+    case: C,
     #[serde(default)]
     shared_id: Option<String>,
     #[serde(default)]
     compact: bool,
+}
+
+#[derive(Deserialize)]
+struct EvolveRequest {
+    problem_id: String,
+    #[serde(flatten)]
+    note: NoteRequest<experience::EvolveCaseInput>,
 }
 
 #[derive(Deserialize)]
@@ -512,6 +550,20 @@ pub(super) async fn call<S: Store>(store: &S, tool: &str, arguments: Value) -> R
                     request.case,
                     request.shared_id.as_deref(),
                     request.compact,
+                )
+                .await?,
+            )?
+        }
+        "experience.evolve" => {
+            let EvolveRequest { problem_id, note } = serde_json::from_value(arguments)?;
+            serde_json::to_value(
+                experience::evolve_case(
+                    store,
+                    note.context,
+                    &problem_id,
+                    note.case,
+                    note.shared_id.as_deref(),
+                    note.compact,
                 )
                 .await?,
             )?
@@ -653,6 +705,7 @@ mod tests {
             limit: 5,
             strict: false,
             include_retired: false,
+            exclude_failing: false,
             human: false,
         }
     }
@@ -695,6 +748,12 @@ mod tests {
                 failed: false,
                 not_applicable: false,
                 note: None,
+            },
+            ExperienceCommand::Evolve {
+                problem_id: "p".to_string(),
+                file: PathBuf::from("case.json"),
+                compact: false,
+                shared_id: None,
             },
             ExperienceCommand::Retire {
                 problem_id: "p".to_string(),
@@ -767,12 +826,14 @@ mod tests {
             limit,
             strict: true,
             include_retired: true,
+            exclude_failing: true,
             human: true,
         })
         .await;
         assert_eq!(explicit["machine"], "dori");
         assert_eq!(explicit["strict"], true);
         assert_eq!(explicit["include_retired"], true);
+        assert_eq!(explicit["exclude_failing"], true);
         assert_eq!(explicit["human"], true);
     }
 }

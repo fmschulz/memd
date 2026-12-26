@@ -4,8 +4,10 @@
 use std::path::Path;
 
 use super::*;
+use crate::experience::ROLE_LESSON;
 use crate::store::metadata::MetadataStore;
 use crate::store::persistent::{PersistentStore, PersistentStoreConfig};
+use crate::task_memory::TaskSearchFilters;
 use crate::types::{ProjectId, TenantId};
 
 const T0: i64 = 1_800_000_000_000;

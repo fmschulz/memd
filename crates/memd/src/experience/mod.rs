@@ -23,7 +23,10 @@ use crate::types::{ProjectId, PromotionState, TenantId};
 
 pub use batch::{record_cases_jsonl, BatchError, BatchReport};
 pub use bundle::{export_bundle, import_bundle, ExperienceBundleV1, ImportReport};
-pub use note::{record_case, CaseCheck, CaseFile, CheckMethod, NoteOutcome, MAX_CASE_BYTES};
+pub use note::{
+    evolve_case, record_case, CaseCheck, CaseFile, CheckMethod, EvolveCaseInput, EvolveOutcome,
+    NoteOutcome, MAX_CASE_BYTES,
+};
 pub use outcome::{record_outcome, retire_case, OutcomeRecorded, RetireOutcome};
 pub use recall::{
     retrieve_lessons, ApplicableLesson, LessonIndex, LessonQuery, LessonRecall, RecallAbstention,
@@ -117,6 +120,9 @@ pub enum ExperienceEvent {
     Correction {
         problem_id: String,
         supersedes_id: String,
+        /// Other current heads merged into this same replacement.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        also_supersedes: Vec<String>,
         replacement: ConditionalLesson,
     },
     /// One reuse of the case in this store, and how it went.
@@ -147,6 +153,20 @@ pub enum ExperienceEvent {
     Unretire {
         problem_id: String,
     },
+}
+
+impl ExperienceEvent {
+    fn correction_targets(&self) -> impl Iterator<Item = &str> {
+        let (first, others) = match self {
+            Self::Correction {
+                supersedes_id,
+                also_supersedes,
+                ..
+            } => (Some(supersedes_id), also_supersedes.as_slice()),
+            _ => (None, &[][..]),
+        };
+        first.into_iter().chain(others).map(String::as_str)
+    }
 }
 
 /// How one reuse of a case went.
@@ -371,6 +391,46 @@ pub struct ExperienceCase {
 }
 
 impl ExperienceCase {
+    /// Most recent attempt per action, newest first. A checked fix stays out
+    /// of this list until a later attempt records the same action as failed.
+    fn failed_actions(&self) -> Vec<&str> {
+        let mut checked = HashSet::new();
+        let mut attempts = Vec::new();
+        for artifact in &self.events {
+            match &artifact.experience {
+                Some(ExperienceEvent::Attempt {
+                    ordinal, action, ..
+                }) => {
+                    attempts.push((*ordinal, artifact.artifact_id.as_str(), action.as_str()));
+                }
+                Some(ExperienceEvent::Check(receipt)) if receipt.supports_lesson() => {
+                    checked.insert(receipt.attempt_id.as_str());
+                }
+                Some(ExperienceEvent::ObservedCheck(check)) => {
+                    checked.insert(check.attempt_id.as_str());
+                }
+                _ => {}
+            }
+        }
+        attempts.sort_unstable_by_key(|&(ordinal, ..)| std::cmp::Reverse(ordinal));
+        let mut seen = HashSet::new();
+        attempts
+            .into_iter()
+            .filter_map(|(_, id, action)| {
+                (seen.insert(action) && !checked.contains(id)).then_some(action)
+            })
+            .collect()
+    }
+
+    /// Include tied branches that have no winner in `current_lessons`.
+    fn lesson_head_ids(&self) -> HashSet<&str> {
+        self.current_lessons
+            .iter()
+            .map(|head| head.artifact_id.as_str())
+            .chain(self.lesson_conflicts.iter().flatten().map(String::as_str))
+            .collect()
+    }
+
     /// True when a current lesson is shared with other projects.
     pub fn is_shared(&self) -> bool {
         self.current_lessons
@@ -475,7 +535,17 @@ async fn record_unlocked<S: Store + ?Sized>(
             problem_id,
             supersedes_id,
             replacement,
-        } => record_correction(store, context, problem_id, supersedes_id, replacement).await,
+        } => {
+            record_correction(
+                store,
+                context,
+                problem_id,
+                supersedes_id,
+                Vec::new(),
+                replacement,
+            )
+            .await
+        }
     }
 }
 
@@ -850,6 +920,7 @@ async fn record_correction<S: Store + ?Sized>(
     context: ExperienceContext,
     problem_id: String,
     supersedes_id: String,
+    also_supersedes: Vec<String>,
     replacement: ConditionalLesson,
 ) -> Result<Written> {
     require_text("supersedes_id", &supersedes_id)?;
@@ -861,30 +932,17 @@ async fn record_correction<S: Store + ?Sized>(
     let problem = validate_lesson(store, &context, &replacement).await?;
     validate_conflict_refs(store, &context, &problem, &replacement).await?;
     let case = resolve_case(store, &context.tenant_id, &problem_id).await?;
-    let is_conflicted_head = case
-        .lesson_conflicts
-        .iter()
-        .flatten()
-        .any(|artifact_id| artifact_id == &supersedes_id);
-    let current = case
-        .current_lessons
-        .iter()
-        .find(|artifact| artifact.artifact_id == supersedes_id)
-        .or_else(|| {
-            if is_conflicted_head {
-                case.events
-                    .iter()
-                    .find(|artifact| artifact.artifact_id == supersedes_id)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| {
-            validation(format!(
-                "supersedes_id '{supersedes_id}' is not a current lesson head"
-            ))
-        })?;
-    ensure_causal_time(context.observed_at_ms, current, "correction")?;
+    let heads = case.lesson_head_ids();
+    for id in std::iter::once(&supersedes_id).chain(&also_supersedes) {
+        let current = case
+            .events
+            .iter()
+            .find(|artifact| artifact.artifact_id == *id && heads.contains(id.as_str()))
+            .ok_or_else(|| {
+                validation(format!("supersedes_id '{id}' is not a current lesson head"))
+            })?;
+        ensure_causal_time(context.observed_at_ms, current, "correction")?;
+    }
 
     let mut artifact = TaskArtifact::new(
         ArtifactKind::Revision,
@@ -902,6 +960,7 @@ async fn record_correction<S: Store + ?Sized>(
     artifact.related_artifact_ids = {
         let mut refs = validation::lesson_related_ids(&replacement);
         refs.push(supersedes_id.clone());
+        refs.extend(also_supersedes.iter().cloned());
         refs.sort();
         refs.dedup();
         refs
@@ -909,6 +968,7 @@ async fn record_correction<S: Store + ?Sized>(
     artifact.experience = Some(ExperienceEvent::Correction {
         problem_id,
         supersedes_id,
+        also_supersedes,
         replacement,
     });
     write_artifact(store, artifact, true).await

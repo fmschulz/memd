@@ -322,25 +322,23 @@ pub(crate) fn validate_case(artifacts: &[TaskArtifact]) -> Result<()> {
                 validate_embedded_lesson(lesson)?;
                 validate_lesson_refs(&by_id, artifact, lesson)?;
             }
-            ExperienceEvent::Correction {
-                supersedes_id,
-                replacement,
-                ..
-            } => {
+            event @ ExperienceEvent::Correction { replacement, .. } => {
                 validate_embedded_lesson(replacement)?;
                 validate_lesson_refs(&by_id, artifact, replacement)?;
-                let target = ensure_ref(&by_id, supersedes_id, "superseded lesson", artifact)?;
-                if lesson_from_event(required_event(target)?).is_none() {
-                    return Err(validation(format!(
-                        "correction '{}' supersedes a non-lesson artifact",
-                        artifact.artifact_id
-                    )));
-                }
-                if event_time(artifact) < event_time(target) {
-                    return Err(validation(format!(
-                        "correction '{}' predates its superseded lesson",
-                        artifact.artifact_id
-                    )));
+                for id in event.correction_targets() {
+                    let target = ensure_ref(&by_id, id, "superseded lesson", artifact)?;
+                    if lesson_from_event(required_event(target)?).is_none() {
+                        return Err(validation(format!(
+                            "correction '{}' supersedes a non-lesson artifact",
+                            artifact.artifact_id
+                        )));
+                    }
+                    if event_time(artifact) < event_time(target) {
+                        return Err(validation(format!(
+                            "correction '{}' predates its superseded lesson",
+                            artifact.artifact_id
+                        )));
+                    }
                 }
             }
             ExperienceEvent::Outcome { lesson_id, .. } => {
@@ -559,13 +557,9 @@ pub(crate) fn validate_artifact_shape(artifact: &TaskArtifact) -> Result<()> {
         ExperienceEvent::Check(receipt) => vec![receipt.attempt_id.clone()],
         ExperienceEvent::ObservedCheck(check) => vec![check.attempt_id.clone()],
         ExperienceEvent::Lesson(lesson) => lesson_related_ids(lesson),
-        ExperienceEvent::Correction {
-            supersedes_id,
-            replacement,
-            ..
-        } => {
+        ExperienceEvent::Correction { replacement, .. } => {
             let mut ids = lesson_related_ids(replacement);
-            ids.push(supersedes_id.clone());
+            ids.extend(event.correction_targets().map(str::to_owned));
             ids
         }
         ExperienceEvent::Outcome { .. }
@@ -609,31 +603,58 @@ pub(crate) fn validate_embedded_lesson(lesson: &ConditionalLesson) -> Result<()>
 pub(crate) fn current_lesson_heads(
     artifacts: &[TaskArtifact],
 ) -> Result<(Vec<TaskArtifact>, Vec<Vec<String>>)> {
-    let by_id = artifacts
-        .iter()
-        .map(|artifact| (artifact.artifact_id.as_str(), artifact))
-        .collect::<HashMap<_, _>>();
+    let mut heads = Vec::new();
+    let mut conflicts = Vec::new();
+    for branch in lesson_branches(artifacts)? {
+        if let [head] = branch.latest.as_slice() {
+            heads.push((*head).clone());
+        } else {
+            conflicts.push(
+                branch
+                    .latest
+                    .iter()
+                    .map(|head| head.artifact_id.clone())
+                    .collect(),
+            );
+        }
+    }
+    // A correction that merged several roots is reachable from each of them.
+    sort_artifacts(&mut heads);
+    heads.dedup_by(|a, b| a.artifact_id == b.artifact_id);
+    conflicts.sort();
+    conflicts.dedup();
+    Ok((heads, conflicts))
+}
+
+/// All descendants of one original lesson, including the root and any tied heads.
+pub(super) struct LessonBranch<'a> {
+    pub ids: HashSet<&'a str>,
+    pub latest: Vec<&'a TaskArtifact>,
+}
+
+pub(super) fn lesson_branches(artifacts: &[TaskArtifact]) -> Result<Vec<LessonBranch<'_>>> {
     let mut children: HashMap<&str, Vec<&TaskArtifact>> = HashMap::new();
     let roots = artifacts
         .iter()
         .filter(|artifact| matches!(artifact.experience, Some(ExperienceEvent::Lesson(_))))
         .collect::<Vec<_>>();
     for artifact in artifacts {
-        if let Some(ExperienceEvent::Correction { supersedes_id, .. }) = &artifact.experience {
-            if by_id.contains_key(supersedes_id.as_str()) {
-                children
-                    .entry(supersedes_id.as_str())
-                    .or_default()
-                    .push(artifact);
-            }
+        for id in required_event(artifact)?.correction_targets() {
+            children.entry(id).or_default().push(artifact);
         }
     }
 
-    let mut heads = Vec::new();
-    let mut conflicts = Vec::new();
+    let mut branches = Vec::new();
     for root in roots {
         let mut terminals = Vec::new();
-        collect_terminals(root, &children, &mut HashSet::new(), &mut terminals)?;
+        let mut ids = HashSet::new();
+        collect_terminals(
+            root,
+            &children,
+            &mut HashSet::new(),
+            &mut ids,
+            &mut terminals,
+        )?;
         let max_time = terminals
             .iter()
             .map(|artifact| event_time(artifact))
@@ -644,40 +665,35 @@ pub(crate) fn current_lesson_heads(
             .filter(|artifact| event_time(artifact) == max_time)
             .collect::<Vec<_>>();
         latest.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
-        if latest.len() == 1 {
-            heads.push(latest[0].clone());
-        } else {
-            conflicts.push(
-                latest
-                    .iter()
-                    .map(|artifact| artifact.artifact_id.clone())
-                    .collect(),
-            );
-        }
+        branches.push(LessonBranch { ids, latest });
     }
-    sort_artifacts(&mut heads);
-    conflicts.sort();
-    Ok((heads, conflicts))
+    Ok(branches)
 }
 
 fn collect_terminals<'a>(
     artifact: &'a TaskArtifact,
     children: &HashMap<&str, Vec<&'a TaskArtifact>>,
-    visiting: &mut HashSet<String>,
+    visiting: &mut HashSet<&'a str>,
+    visited: &mut HashSet<&'a str>,
     terminals: &mut Vec<&'a TaskArtifact>,
 ) -> Result<()> {
-    if !visiting.insert(artifact.artifact_id.clone()) {
+    let id = artifact.artifact_id.as_str();
+    if visited.contains(id) {
+        return Ok(());
+    }
+    if !visiting.insert(id) {
         return Err(validation("correction chain contains a cycle"));
     }
     match children.get(artifact.artifact_id.as_str()) {
         Some(next) if !next.is_empty() => {
             for child in next {
-                collect_terminals(child, children, visiting, terminals)?;
+                collect_terminals(child, children, visiting, visited, terminals)?;
             }
         }
         _ => terminals.push(artifact),
     }
-    visiting.remove(&artifact.artifact_id);
+    visiting.remove(id);
+    visited.insert(id);
     Ok(())
 }
 

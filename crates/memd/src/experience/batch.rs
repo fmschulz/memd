@@ -10,14 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use super::note::{shared_id_of, validate_shared_id};
 use super::outcome::{sync_outcomes, sync_retirement};
-use super::recall::EXHAUSTIVE_LIMIT;
+use super::recall::lesson_artifacts;
 use super::{
     lesson_from_event, record_case, require_text, resolve_case, validation, CaseFile,
-    ExperienceContext, OutcomeCounts, EXPERIENCE_MUTATIONS, ROLE_LESSON,
+    ExperienceContext, OutcomeCounts, EXPERIENCE_MUTATIONS,
 };
 use crate::error::Result;
 use crate::store::Store;
-use crate::task_memory::TaskSearchFilters;
 use crate::types::ProjectId;
 
 /// One line that wraps a case file. Unknown fields are rejected.
@@ -221,18 +220,7 @@ async fn shared_cases<S: Store + ?Sized>(
     store: &S,
     context: &ExperienceContext,
 ) -> Result<HashMap<String, String>> {
-    let filters = TaskSearchFilters {
-        artifact_role: Some(ROLE_LESSON.to_string()),
-        ..Default::default()
-    };
-    let chunk_ids = store
-        .search_task_projection_chunk_ids(&context.tenant_id, &filters, EXHAUSTIVE_LIMIT)
-        .await?;
-    let mut lessons = store
-        .resolve_artifacts_for_chunks(&context.tenant_id, &chunk_ids)
-        .await?
-        .into_values()
-        .collect::<Vec<_>>();
+    let mut lessons = lesson_artifacts(store, &context.tenant_id, None).await?;
     // Stable pick when several stored cases carry the same ID.
     lessons.sort_by(|left, right| right.artifact_id.cmp(&left.artifact_id));
     let mut index = HashMap::new();

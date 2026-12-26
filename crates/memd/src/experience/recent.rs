@@ -349,17 +349,14 @@ pub async fn recent_host_lessons_at<S: Store + ?Sized>(
                 problem_id: lesson.problem_id.clone(),
                 lesson_id: artifact.artifact_id.clone(),
                 shared_id: shared_id_of(&artifact),
-                outcomes: case.outcomes,
+                outcomes: case.current_outcomes(),
                 created_at_ms: artifact.timestamp_created,
                 lesson: lesson.clone(),
             },
         ));
     }
     let net_helped = |observed_ms: i64, lesson: &HostLesson| {
-        let raw = lesson
-            .outcomes
-            .helped
-            .saturating_sub(lesson.outcomes.failed.saturating_mul(2));
+        let raw = lesson.outcomes.net_helped().max(0);
         let Some(now) = now_ms else {
             return raw;
         };

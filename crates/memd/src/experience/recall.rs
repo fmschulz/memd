@@ -54,8 +54,10 @@ pub struct LessonQuery {
     /// Also return lessons of retired cases.
     #[serde(default)]
     pub include_retired: bool,
-    /// The machine the caller runs on. It ranks lessons of that machine first
-    /// and never excludes a lesson, except with `strict`, where it stands in
+    /// Omit cases where twice the failure count exceeds the success count.
+    #[serde(default)]
+    pub exclude_failing: bool,
+    /// The caller's machine breaks ranking ties. With `strict`, it stands in
     /// for an unstated `machine`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub prefer_machine: Option<String>,
@@ -82,9 +84,12 @@ pub struct ApplicableLesson {
     /// ID of the case in an external exchange, such as `EXP-17`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_id: Option<String>,
-    /// Reuse counts of the case, when it has any.
+    /// Reuse counts for the current lesson heads, when they have any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcomes: Option<OutcomeCounts>,
+    /// Up to eight most recent distinct failures, in chronological order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_attempts: Vec<String>,
     /// Set for a lesson of a retired case, which only `include_retired` returns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired: Option<Retirement>,
@@ -179,6 +184,7 @@ struct CurrentCase {
     heads: Vec<Current>,
     conflicts: Vec<Vec<String>>,
     outcomes: OutcomeCounts,
+    failed_attempts: Vec<String>,
     retired: Option<Retirement>,
 }
 
@@ -202,42 +208,37 @@ impl Current {
 
 impl CurrentCase {
     fn build(case: super::ExperienceCase) -> Result<Self> {
+        let head_ids = case.lesson_head_ids();
         let mut heads = Vec::new();
-        for artifact in case.events {
-            if !case
-                .current_lessons
-                .iter()
-                .any(|head| head.artifact_id == artifact.artifact_id)
-                && !case
-                    .lesson_conflicts
-                    .iter()
-                    .any(|group| group.contains(&artifact.artifact_id))
-            {
+        for artifact in &case.events {
+            if !head_ids.contains(artifact.artifact_id.as_str()) {
                 continue;
             }
-            let (symptoms, guidance) = {
-                let lesson = lesson_from_event(required_event(&artifact)?)
-                    .expect("current lesson head must contain lesson data");
-                (
-                    lesson
-                        .symptom_terms
-                        .iter()
-                        .flat_map(|term| lexical_tokens(term))
-                        .collect(),
-                    lexical_tokens(&lesson.guidance),
-                )
-            };
+            let lesson = lesson_from_event(required_event(artifact)?)
+                .expect("current lesson head must contain lesson data");
             heads.push(Current {
-                artifact,
-                symptoms,
-                guidance,
+                artifact: artifact.clone(),
+                symptoms: lesson
+                    .symptom_terms
+                    .iter()
+                    .flat_map(|term| lexical_tokens(term))
+                    .collect(),
+                guidance: lexical_tokens(&lesson.guidance),
             });
         }
+        let failed_attempts = case
+            .failed_actions()
+            .into_iter()
+            .take(8)
+            .rev()
+            .map(str::to_owned)
+            .collect();
         Ok(Self {
+            outcomes: case.current_outcomes(),
             task_id: case.problem.task_id,
             heads,
             conflicts: case.lesson_conflicts,
-            outcomes: case.outcomes,
+            failed_attempts,
             retired: case.retired,
         })
     }
@@ -342,6 +343,9 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
     let mut unknown_fields = BTreeSet::new();
     let mut matches = Vec::new();
     for case in &cases {
+        if query.exclude_failing && case.outcomes.net_helped() < 0 {
+            continue;
+        }
         for entry in &case.heads {
             let artifact = &entry.artifact;
             let lesson = entry.lesson();
@@ -376,6 +380,7 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
                     unverified_conditions,
                     shared_id: shared_id_of(artifact),
                     outcomes: Some(case.outcomes).filter(|counts| !counts.is_zero()),
+                    failed_attempts: case.failed_attempts.clone(),
                     retired: case.retired.clone(),
                 },
             });
@@ -438,9 +443,13 @@ pub async fn retrieve_lessons<S: Store + ?Sized>(
     matches.sort_by(|left, right| {
         unverified_environment(&left.item)
             .cmp(&unverified_environment(&right.item))
-            .then_with(|| combined_score(&right.item).total_cmp(&combined_score(&left.item)))
+            .then_with(|| effective_score(&right.item).total_cmp(&effective_score(&left.item)))
             .then_with(|| right.on_preferred_machine.cmp(&left.on_preferred_machine))
             .then_with(|| net_helped(&right.item).cmp(&net_helped(&left.item)))
+            .then_with(|| {
+                (right.item.evidence == LessonEvidence::Executed)
+                    .cmp(&(left.item.evidence == LessonEvidence::Executed))
+            })
             .then_with(|| {
                 super::event_time(&right.item.artifact).cmp(&super::event_time(&left.item.artifact))
             })
@@ -465,6 +474,19 @@ fn unverified_environment(item: &ApplicableLesson) -> bool {
 
 fn combined_score(item: &ApplicableLesson) -> f32 {
     item.lexical_score as f32 + item.semantic_score.unwrap_or(0.0)
+}
+
+// Only rank admitted matches. The raw scores still decide whether a lesson matches.
+fn effective_score(item: &ApplicableLesson) -> f32 {
+    let base = combined_score(item);
+    let net = net_helped(item);
+    if net > 0 {
+        base + 0.25 * (1.0 + net as f32).ln().min(2.0)
+    } else if net < 0 {
+        base - 0.60 * (1.0 + net.unsigned_abs() as f32).ln().min(3.0)
+    } else {
+        base
+    }
 }
 
 fn net_helped(item: &ApplicableLesson) -> i64 {
@@ -526,36 +548,49 @@ async fn semantic_scores<S: Store + ?Sized>(
     Ok((scores, calibrated))
 }
 
+/// Both original lessons and corrections can carry a shared case ID.
+pub(super) async fn lesson_artifacts<S: Store + ?Sized>(
+    store: &S,
+    tenant_id: &TenantId,
+    project: Option<&str>,
+) -> Result<Vec<TaskArtifact>> {
+    let mut chunk_ids = Vec::new();
+    for role in [ROLE_LESSON, ROLE_CORRECTION] {
+        let filters = TaskSearchFilters {
+            artifact_role: Some(role.to_string()),
+            project_id: project.map(str::to_string),
+            ..Default::default()
+        };
+        chunk_ids.extend(
+            store
+                .search_task_projection_chunk_ids(tenant_id, &filters, EXHAUSTIVE_LIMIT)
+                .await?,
+        );
+    }
+    Ok(store
+        .resolve_artifacts_for_chunks(tenant_id, &chunk_ids)
+        .await?
+        .into_values()
+        .collect())
+}
+
 async fn candidate_problems<S: Store + ?Sized>(
     store: &S,
     query: &LessonQuery,
 ) -> Result<Arc<[Problem]>> {
     let mut problems = BTreeSet::new();
-    for role in [ROLE_LESSON, ROLE_CORRECTION] {
-        let filters = TaskSearchFilters {
-            artifact_role: Some(role.to_string()),
-            project_id: if query.include_shared {
-                None
-            } else {
-                query.project_id.as_option().map(str::to_string)
-            },
-            ..Default::default()
-        };
-        let chunk_ids = store
-            .search_task_projection_chunk_ids(&query.tenant_id, &filters, EXHAUSTIVE_LIMIT)
-            .await?;
-        for artifact in store
-            .resolve_artifacts_for_chunks(&query.tenant_id, &chunk_ids)
-            .await?
-            .into_values()
-        {
-            let event = required_event(&artifact)?;
-            let shared = lesson_from_event(event)
-                .is_some_and(|lesson| lesson.visibility == LessonVisibility::Shared);
-            if artifact.project_id == query.project_id || (query.include_shared && shared) {
-                if let Some(id) = problem_id(event) {
-                    problems.insert(id.to_string());
-                }
+    let project = if query.include_shared {
+        None
+    } else {
+        query.project_id.as_option()
+    };
+    for artifact in lesson_artifacts(store, &query.tenant_id, project).await? {
+        let event = required_event(&artifact)?;
+        let shared = lesson_from_event(event)
+            .is_some_and(|lesson| lesson.visibility == LessonVisibility::Shared);
+        if artifact.project_id == query.project_id || (query.include_shared && shared) {
+            if let Some(id) = problem_id(event) {
+                problems.insert(id.to_string());
             }
         }
     }
@@ -776,6 +811,7 @@ fn stale_generation_publish_is_discarded() {
         heads: Vec::new(),
         conflicts: Vec::new(),
         outcomes: OutcomeCounts::default(),
+        failed_attempts: Vec::new(),
         retired: None,
     });
 

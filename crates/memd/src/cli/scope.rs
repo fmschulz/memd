@@ -1720,6 +1720,7 @@ pub(super) mod tests {
             limit: 5,
             strict: false,
             include_retired: false,
+            exclude_failing: false,
             human: false,
         };
         let get = ExperienceCommand::Get {

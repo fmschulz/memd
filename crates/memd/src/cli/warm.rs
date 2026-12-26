@@ -30,7 +30,7 @@ use super::{
     write_cli_log, write_rendered, CliAddRenderOptions,
 };
 
-const WARM_WIRE_PROTOCOL: &str = "7";
+const WARM_WIRE_PROTOCOL: &str = "8";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2572,6 +2572,11 @@ mod tests {
                 ..
             } if worker_version == "0.0.1" && worker_protocol == "1"
         ));
+        assert!(warm_worker_needs_replacement(&err));
+
+        // Protocol 7 has the same package version but predates evolve and exclude_failing.
+        let stale = json!({"memd_version": env!("CARGO_PKG_VERSION"), "warm_wire_protocol": "7"});
+        let err = validate_warm_worker_identity(&stale).unwrap_err();
         assert!(warm_worker_needs_replacement(&err));
 
         // Current payload (with and without RYW probe stats) validates cleanly.

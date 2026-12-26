@@ -30,11 +30,12 @@ mod memory {
     use std::sync::Arc;
 
     use memd::experience::{
-        export_bundle, import_bundle, record, record_case, record_check, resolve_case,
-        retrieve_lessons, validate_check_target, CaseFile, CheckReceipt, ConditionalLesson,
-        ExperienceBundleV1, ExperienceContext, ExperienceEvent, ExperienceResolutionState,
-        LessonApplicability, LessonEvidence, LessonQuery, LessonRecall, LessonVisibility,
-        RecallAbstention, RecordEvent, SourceFingerprint, SourceFingerprintCoverage,
+        evolve_case, export_bundle, import_bundle, record, record_case, record_check, resolve_case,
+        retire_case, retrieve_lessons, validate_check_target, CaseFile, CheckMethod, CheckReceipt,
+        ConditionalLesson, ExperienceBundleV1, ExperienceContext, ExperienceEvent,
+        ExperienceResolutionState, LessonApplicability, LessonEvidence, LessonQuery, LessonRecall,
+        LessonVisibility, RecallAbstention, RecordEvent, SourceFingerprint,
+        SourceFingerprintCoverage,
     };
     use memd::store::{MemoryStore, Store};
     use memd::task_memory::{
@@ -296,6 +297,7 @@ mod memory {
                 limit: 5,
                 strict: true,
                 include_retired: false,
+                exclude_failing: false,
                 prefer_machine: None,
             },
         )
@@ -665,7 +667,7 @@ mod memory {
                 &problem,
                 &check,
                 "Original guidance",
-                LessonVisibility::Project,
+                LessonVisibility::Shared,
             )),
         )
         .await
@@ -691,7 +693,7 @@ mod memory {
             import_bundle(&branch_store, &problem.tenant_id, base_bundle.clone())
                 .await
                 .unwrap();
-            let mut replacement = lesson(&problem, &check, guidance, LessonVisibility::Project);
+            let mut replacement = lesson(&problem, &check, guidance, LessonVisibility::Shared);
             replacement.symptom_terms = symptom_terms;
             let branch = record(
                 &branch_store,
@@ -729,6 +731,27 @@ mod memory {
         };
         branch_ids.sort();
         assert_eq!(lesson_ids, branch_ids);
+
+        let mut input = serde_json::to_value(cargo_case("Use the pinned toolchain")).unwrap();
+        input.as_object_mut().unwrap().remove("visibility");
+        let evolved = evolve_case(
+            &target,
+            context("project_a", START_MS),
+            &problem.artifact_id,
+            serde_json::from_value::<memd::experience::EvolveCaseInput>(input).unwrap(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(evolved.superseded_lesson_ids, branch_ids);
+        let case = resolve_case(&target, &problem.tenant_id, &problem.artifact_id)
+            .await
+            .unwrap();
+        assert!(case.lesson_conflicts.is_empty());
+        assert_eq!(case.current_lessons.len(), 1);
+        assert_eq!(case.current_lessons[0].artifact_id, evolved.lesson_id);
+        assert!(case.is_shared(), "all tied heads were shared");
     }
 
     #[tokio::test]
@@ -1104,6 +1127,8 @@ mod memory {
             evidence: LessonEvidence::Observed,
             ..Default::default()
         };
+        let mut offline_fix = conflicting.clone();
+        offline_fix.guidance = "Switch toolchains".into();
         conflicting.conflicts_with = vec![note.lesson_id.clone()];
         let second = record(
             &store,
@@ -1127,10 +1152,494 @@ mod memory {
             lesson_ids
                 .into_iter()
                 .collect::<std::collections::HashSet<_>>(),
-            [note.lesson_id.clone(), second.artifact_id]
+            [note.lesson_id.clone(), second.artifact_id.clone()]
                 .into_iter()
                 .collect()
         );
+
+        let tenant = tenant("experience_test");
+        let old = export_bundle(&store, &tenant, std::slice::from_ref(&note.problem_id))
+            .await
+            .unwrap();
+        let evolved = evolve_case(
+            &store,
+            context("project_a", START_MS),
+            &note.problem_id,
+            cargo_case("Use the workspace lockfile"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let mut expected = [note.lesson_id.clone(), second.artifact_id];
+        expected.sort();
+        assert_eq!(evolved.superseded_lesson_ids, expected);
+        assert_eq!(evolved.rows_written, 1);
+        let LessonRecall::Matches { lessons } =
+            recall(&store, "project_a", false, None, None, None).await
+        else {
+            panic!("evolution should clear cached conflicts");
+        };
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0].artifact.artifact_id, evolved.lesson_id);
+        assert_eq!(lessons[0].shared_id.as_deref(), Some("EXP-71"));
+        let bundle = export_bundle(&store, &tenant, std::slice::from_ref(&note.problem_id))
+            .await
+            .unwrap();
+        let replica = MemoryStore::new();
+        import_bundle(&replica, &tenant, bundle.clone())
+            .await
+            .unwrap();
+        let restored = resolve_case(&replica, &tenant, &note.problem_id)
+            .await
+            .unwrap();
+        assert_eq!(restored.current_lessons, [lessons[0].artifact.clone()]);
+        assert!(restored.lesson_conflicts.is_empty());
+
+        // An offline correction to the second root must not undo the merge.
+        let offline = MemoryStore::new();
+        import_bundle(&offline, &tenant, old.clone()).await.unwrap();
+        record(
+            &offline,
+            context("project_a", START_MS + 200),
+            RecordEvent::Correction {
+                problem_id: note.problem_id.clone(),
+                supersedes_id: expected[1].clone(),
+                replacement: offline_fix.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let stale = export_bundle(&offline, &tenant, std::slice::from_ref(&note.problem_id))
+            .await
+            .unwrap();
+        let error = import_bundle(&replica, &tenant, stale).await.unwrap_err();
+        assert!(error.to_string().contains("targets stale ancestor"));
+
+        // A later local branch on the first root must not weaken the stale
+        // guard for the second one, even after both have seen the merge.
+        let local = MemoryStore::new();
+        import_bundle(&local, &tenant, old).await.unwrap();
+        let correction = |id: &str| RecordEvent::Correction {
+            problem_id: note.problem_id.clone(),
+            supersedes_id: id.to_owned(),
+            replacement: offline_fix.clone(),
+        };
+        record(
+            &local,
+            context("project_a", START_MS + 300),
+            correction(&note.lesson_id),
+        )
+        .await
+        .unwrap();
+        import_bundle(&local, &tenant, bundle).await.unwrap();
+        record(
+            &local,
+            context("project_a", START_MS + 200),
+            correction(&evolved.lesson_id),
+        )
+        .await
+        .unwrap();
+        record(
+            &replica,
+            context("project_a", START_MS + 250),
+            correction(&evolved.lesson_id),
+        )
+        .await
+        .unwrap();
+        let stale = export_bundle(&replica, &tenant, &[note.problem_id])
+            .await
+            .unwrap();
+        let error = import_bundle(&local, &tenant, stale).await.unwrap_err();
+        assert!(error.to_string().contains("targets stale ancestor"));
+    }
+
+    #[tokio::test]
+    async fn evolve_appends_only_new_failures_and_a_checked_fix_after_the_last_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        let ctx = context("project_a", START_MS);
+        let mut case = cargo_case("Use a mirror");
+        case.failed.push("retry the build".into());
+        let note = record_case(&store, ctx.clone(), case.clone(), None, true)
+            .await
+            .unwrap();
+        let find = || recall(&store, "project_a", false, None, None, None);
+        let LessonRecall::Matches { lessons } = find().await else {
+            panic!("missing original")
+        };
+        assert_eq!(lessons[0].failed_attempts, ["retry the build"]);
+        case.failed
+            .extend([case.fix, "clear cache".into(), "clear cache".into()]);
+        case.fix = "Pin the registry".into();
+        case.check.method = CheckMethod::Executed;
+        let updated = evolve_case(
+            &store,
+            ctx.clone(),
+            &note.problem_id,
+            case,
+            Some("EXP-90"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.evidence, LessonEvidence::Observed);
+        assert_eq!(updated.superseded_lesson_ids, [note.lesson_id]);
+        let LessonRecall::Matches { lessons } = find().await else {
+            panic!("missing replacement")
+        };
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0].artifact.artifact_id, updated.lesson_id);
+        assert_eq!(
+            lessons[0].failed_attempts,
+            ["retry the build", "Use a mirror", "clear cache"]
+        );
+        let history = resolve_case(&store, &ctx.tenant_id, &note.problem_id)
+            .await
+            .unwrap();
+        assert!(history
+            .events
+            .windows(2)
+            .all(|pair| pair[0].timestamp_observed < pair[1].timestamp_observed));
+        let mut later = cargo_case("Use the new registry");
+        later.failed = (1..=7).map(|i| format!("try mirror {i}")).collect();
+        evolve_case(&store, ctx, &note.problem_id, later, None, true)
+            .await
+            .unwrap();
+        let LessonRecall::Matches { lessons } = find().await else {
+            panic!("missing second replacement")
+        };
+        assert_eq!(
+            lessons[0].failed_attempts,
+            [
+                "clear cache",
+                "try mirror 1",
+                "try mirror 2",
+                "try mirror 3",
+                "try mirror 4",
+                "try mirror 5",
+                "try mirror 6",
+                "try mirror 7",
+            ]
+        );
+        assert_eq!(lessons[0].shared_id.as_deref(), Some("EXP-90"));
+        assert_eq!(updated.appended_attempt_ids.len(), 3);
+        assert_eq!(updated.rows_written, 5);
+    }
+
+    #[tokio::test]
+    async fn evolve_keeps_working_fixes_out_of_avoid_until_they_explicitly_fail() {
+        let store = MemoryStore::new();
+        let ctx = context("project_a", START_MS);
+        let original = cargo_case("Use a mirror");
+        let note = record_case(&store, ctx.clone(), original.clone(), None, true)
+            .await
+            .unwrap();
+        let find = || recall(&store, "project_a", false, None, None, None);
+        let mut improved = cargo_case("Use the local mirror");
+        evolve_case(
+            &store,
+            ctx.clone(),
+            &note.problem_id,
+            improved.clone(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let LessonRecall::Matches { lessons } = find().await else {
+            panic!("missing refinement")
+        };
+        assert_eq!(lessons[0].failed_attempts, ["retry the build"]);
+
+        improved.failed.push(original.fix);
+        let changed = evolve_case(&store, ctx, &note.problem_id, improved, None, true)
+            .await
+            .unwrap();
+        assert_eq!(changed.appended_attempt_ids.len(), 2);
+        let LessonRecall::Matches { lessons } = find().await else {
+            panic!("missing update")
+        };
+        assert_eq!(
+            lessons[0].failed_attempts,
+            ["retry the build", "Use a mirror"]
+        );
+    }
+
+    #[tokio::test]
+    async fn evolve_rejects_another_projects_shared_id_before_writing() {
+        let store = MemoryStore::new();
+        record_case(
+            &store,
+            context("project_b", START_MS),
+            cargo_case("Use a mirror"),
+            Some("EXP-7"),
+            true,
+        )
+        .await
+        .unwrap();
+        let ctx = context("project_a", START_MS);
+        let local = record_case(
+            &store,
+            ctx.clone(),
+            cargo_case("Pin dependencies"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let before = resolve_case(&store, &ctx.tenant_id, &local.problem_id)
+            .await
+            .unwrap();
+        let err = evolve_case(
+            &store,
+            ctx.clone(),
+            &local.problem_id,
+            cargo_case("New guidance"),
+            Some("EXP-7"),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("EXP-7") && err.to_string().contains("another problem"),
+            "{err}"
+        );
+        assert_eq!(
+            resolve_case(&store, &ctx.tenant_id, &local.problem_id)
+                .await
+                .unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn evolve_rejects_changing_the_cases_shared_id_before_writing() {
+        let store = MemoryStore::new();
+        let ctx = context("project_a", START_MS);
+        let note = record_case(
+            &store,
+            ctx.clone(),
+            cargo_case("Use a mirror"),
+            Some("EXP-7"),
+            true,
+        )
+        .await
+        .unwrap();
+        let before = resolve_case(&store, &ctx.tenant_id, &note.problem_id)
+            .await
+            .unwrap();
+        let err = evolve_case(
+            &store,
+            ctx.clone(),
+            &note.problem_id,
+            cargo_case("New guidance"),
+            Some("EXP-8"),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("EXP-7") && err.to_string().contains("EXP-8"),
+            "{err}"
+        );
+        assert_eq!(
+            resolve_case(&store, &ctx.tenant_id, &note.problem_id)
+                .await
+                .unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn executed_evidence_breaks_a_tie_even_without_outcomes() {
+        let store = MemoryStore::new();
+        let problem = record_problem(&store, "project_a", START_MS).await;
+        let attempt = record_attempt(&store, &problem, None, START_MS + 1).await;
+        let receipt = record_check(
+            &store,
+            context("project_a", START_MS + 2),
+            successful_receipt(&attempt.artifact_id, START_MS + 2),
+        )
+        .await
+        .unwrap();
+        let mut executed = cargo_case("Pin packages");
+        executed.check.method = CheckMethod::Executed;
+        executed.check.receipt_id = Some(receipt.artifact_id);
+        let first = record_case(
+            &store,
+            context("project_a", START_MS + 4),
+            executed,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        record_case(
+            &store,
+            context("project_a", START_MS + 100),
+            cargo_case("Use a mirror"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let LessonRecall::Matches { lessons } =
+            recall(&store, "project_a", false, None, None, None).await
+        else {
+            panic!("missing lessons");
+        };
+        assert_eq!(lessons.len(), 2);
+        assert_eq!(lessons[0].lexical_score, lessons[1].lexical_score);
+        assert_eq!(lessons[0].semantic_score, lessons[1].semantic_score);
+        assert_eq!(lessons[0].artifact.artifact_id, first.lesson_id);
+    }
+
+    #[tokio::test]
+    async fn rechecking_the_same_fix_does_not_recommend_avoiding_it() {
+        let store = MemoryStore::new();
+        let ctx = context("project_a", START_MS);
+        let mut case = cargo_case("Use a mirror");
+        let note = record_case(&store, ctx.clone(), case.clone(), None, true)
+            .await
+            .unwrap();
+        case.symptoms.push("network timeout".into());
+        evolve_case(&store, ctx, &note.problem_id, case, None, true)
+            .await
+            .unwrap();
+        let LessonRecall::Matches { lessons } =
+            recall(&store, "project_a", false, None, None, None).await
+        else {
+            panic!("missing replacement");
+        };
+        assert_eq!(lessons[0].failed_attempts, ["retry the build"]);
+    }
+
+    #[tokio::test]
+    async fn evolve_requires_a_passing_receipt_from_this_problem_before_writing() {
+        let store = MemoryStore::new();
+        let ctx = context("project_a", START_MS);
+        let note = record_case(&store, ctx.clone(), cargo_case("Use a mirror"), None, true)
+            .await
+            .unwrap();
+        let other = record_case(
+            &store,
+            ctx.clone(),
+            cargo_case("Pin the registry"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let receipt = |id: &str, exit| {
+            let mut receipt = successful_receipt(id, START_MS + 20);
+            receipt.exit_code = Some(exit);
+            record_check(&store, context("project_a", START_MS + 20), receipt)
+        };
+        let foreign = receipt(&other.attempt_ids[1], 0).await.unwrap();
+        let failed = receipt(&note.attempt_ids[1], 1).await.unwrap();
+        let passed = receipt(&note.attempt_ids[1], 0).await.unwrap();
+        let mut update = cargo_case("Use the verified mirror");
+        update.failed = vec!["try an unpinned mirror".into()];
+        update.check.method = CheckMethod::Executed;
+        let before = resolve_case(&store, &ctx.tenant_id, &note.problem_id)
+            .await
+            .unwrap();
+        for id in [foreign.artifact_id, failed.artifact_id, note.check_id] {
+            update.check.receipt_id = Some(id);
+            assert!(evolve_case(
+                &store,
+                ctx.clone(),
+                &note.problem_id,
+                update.clone(),
+                None,
+                false
+            )
+            .await
+            .is_err());
+        }
+        assert_eq!(
+            resolve_case(&store, &ctx.tenant_id, &note.problem_id)
+                .await
+                .unwrap(),
+            before
+        );
+        update.check.receipt_id = Some(passed.artifact_id.clone());
+        let evolved = evolve_case(
+            &store,
+            ctx.clone(),
+            &note.problem_id,
+            update.clone(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(evolved.check_id, passed.artifact_id);
+        assert_eq!(evolved.appended_attempt_ids.len(), 1);
+        assert_eq!(evolved.rows_written, 2);
+        assert_eq!(evolved.evidence, LessonEvidence::Executed);
+        // A different caller's evidence URI does not change the submitted lesson.
+        let mut next = ctx;
+        next.provenance.uri = Some("file:///other-run".into());
+        let retry = evolve_case(&store, next, &note.problem_id, update, None, false)
+            .await
+            .unwrap();
+        assert!(retry.replay);
+        assert_eq!(retry.lesson_id, evolved.lesson_id);
+        assert_eq!(retry.rows_written, 0);
+        let mut legacy = serde_json::to_value(&evolved).unwrap();
+        legacy.as_object_mut().unwrap().remove("replay");
+        assert_eq!(
+            serde_json::from_value::<memd::experience::EvolveOutcome>(legacy).unwrap(),
+            evolved
+        );
+        let LessonRecall::Matches { lessons } =
+            recall(&store, "project_a", false, None, None, None).await
+        else {
+            panic!("missing executed lesson");
+        };
+        let hit = lessons
+            .iter()
+            .find(|item| item.artifact.artifact_id == evolved.lesson_id)
+            .unwrap();
+        assert_eq!(hit.evidence, LessonEvidence::Executed);
+        assert_eq!(
+            hit.failed_attempts,
+            ["retry the build", "try an unpinned mirror"]
+        );
+    }
+
+    #[tokio::test]
+    async fn evolving_a_shared_case_requires_ownership_and_an_active_problem() {
+        let store = MemoryStore::new();
+        let ctx = context("project_a", START_MS);
+        let note = record_case(&store, ctx.clone(), cargo_case("Use a mirror"), None, true)
+            .await
+            .unwrap();
+        let update = cargo_case("Change registry");
+        let id = &note.problem_id;
+        let error = evolve_case(
+            &store,
+            context("project_b", START_MS),
+            id,
+            update.clone(),
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("project scope mismatch"));
+        retire_case(&store, ctx.clone(), id, "obsolete".into(), None)
+            .await
+            .unwrap();
+        let error = evolve_case(&store, ctx.clone(), id, update, None, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("retired"));
+        let case = resolve_case(&store, &ctx.tenant_id, id).await.unwrap();
+        assert_eq!(case.events.len(), 6);
+        assert_eq!(case.current_lessons[0].artifact_id, note.lesson_id);
     }
 
     async fn record_problem<S: Store>(store: &S, project: &str, time: i64) -> TaskArtifact {
@@ -1236,6 +1745,7 @@ mod memory {
                 limit: 5,
                 strict: true,
                 include_retired: false,
+                exclude_failing: false,
                 prefer_machine: None,
             },
         )
@@ -1364,6 +1874,7 @@ mod reuse {
             limit: 5,
             strict: false,
             include_retired: false,
+            exclude_failing: false,
             prefer_machine: None,
         }
     }
@@ -1596,6 +2107,103 @@ mod reuse {
     }
 
     #[tokio::test]
+    async fn reuse_changes_ranking_without_changing_match_scores_or_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PersistentStore::open(PersistentStoreConfig {
+            data_dir: dir.path().into(),
+            enable_dense_search: false,
+            enable_hybrid_search: true,
+            hybrid_config: Some(memd::store::HybridConfig {
+                dense_k: 0,
+                enable_sparse: true,
+                enable_rerank: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        for fix in [
+            "Retry.",
+            "Try another partition.",
+            "Request more memory.",
+            "Retry sbatch.",
+        ] {
+            note(
+                &store,
+                "project_a",
+                START_MS,
+                case_json("Submission failed", &["sbatch"], fix, json!({})),
+                None,
+            )
+            .await;
+        }
+        let search = query("project_a", "sbatch");
+        let before = lessons(&store, search.clone()).await;
+        assert_eq!(before[0]["lexical_score"], 3);
+        assert_eq!(before[1]["lexical_score"], 2);
+        assert_eq!(before[3]["lexical_score"], 2);
+        let gap = before[1]["semantic_score"].as_f64().unwrap()
+            - before[3]["semantic_score"].as_f64().unwrap();
+        assert!(gap > 0.0 && gap < 0.01);
+        for (index, result, count) in [(0, "failed", 4), (1, "failed", 3), (3, "helped", 3)] {
+            let id = before[index]["artifact"]["experience"]["problem_id"]
+                .as_str()
+                .unwrap();
+            for _ in 0..count {
+                outcome(&store, "project_a", id, result).await;
+            }
+        }
+        let found = lessons(&store, search).await;
+        assert_eq!(found.len(), 4);
+        for (position, original) in [3, 2, 0, 1].into_iter().enumerate() {
+            for key in ["artifact", "lexical_score", "semantic_score"] {
+                assert_eq!(
+                    found[position][key], before[original][key],
+                    "{position} {key}"
+                );
+            }
+        }
+        assert_eq!(
+            abstention(&store, query("project_a", "kernel panic")).await,
+            RecallAbstention::NoMatch
+        );
+    }
+
+    #[tokio::test]
+    async fn extreme_synced_counts_stay_bounded_and_never_admit_unrelated_guidance() {
+        let store = MemoryStore::new();
+        let lines = [
+            envelope(
+                "neutral",
+                "Change sbatch options",
+                json!({"outcomes":{"helped":2,"failed":1}}),
+            ),
+            envelope(
+                "positive",
+                "Change partition",
+                json!({"outcomes":{"helped":u64::MAX}}),
+            ),
+            envelope(
+                "negative",
+                "Retry sbatch",
+                json!({"outcomes":{"failed":u64::MAX}}),
+            ),
+        ];
+        assert_eq!(ingest(&store, "project_a", &lines).await["created"], 3);
+        let mut search = query("project_a", "sbatch");
+        let found = lessons(&store, search.clone()).await;
+        assert_eq!(found[0]["shared_id"], "neutral");
+        assert_eq!(found[1]["shared_id"], "positive");
+        assert_eq!(found[2]["shared_id"], "negative");
+        search.exclude_failing = true;
+        assert_eq!(lessons(&store, search).await, found[..2]);
+        assert_eq!(
+            abstention(&store, query("project_a", "kernel panic")).await,
+            RecallAbstention::NoMatch
+        );
+    }
+
+    #[tokio::test]
     async fn guidance_words_match_with_half_the_weight_of_symptom_words() {
         let store = MemoryStore::new();
         quota_case(&store, "project_a", START_MS, json!({})).await;
@@ -1727,6 +2335,100 @@ mod reuse {
             1
         );
         assert_eq!(abstention(&store, q).await, RecallAbstention::NoMatch);
+    }
+
+    #[tokio::test]
+    async fn evolve_scopes_synced_and_untargeted_outcomes_by_head_creation_time() {
+        let store = MemoryStore::new();
+        let line = envelope(
+            "EXP-11",
+            "Use the default partition",
+            json!({"outcomes":{"helped":5}}),
+        );
+        assert_eq!(ingest(&store, "project_a", &[line]).await["created"], 1);
+        let original = lessons(&store, query("project_a", "sbatch")).await;
+        let id = original[0]["artifact"]["experience"]["problem_id"]
+            .as_str()
+            .unwrap();
+        outcome(&store, "project_a", id, "failed").await;
+        let update = case_json(
+            "quota",
+            &["sbatch"],
+            "Set the account.",
+            json!({"machine":"dori"}),
+        );
+        memd::experience::evolve_case(
+            &store,
+            context("project_a", START_MS),
+            id,
+            serde_json::from_value::<CaseFile>(update).unwrap(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let bundle = export_bundle(&store, &tenant(), &[id.to_owned()])
+            .await
+            .unwrap();
+
+        // Model a legacy outcome with no lesson ID. Keep observation times
+        // unchanged so only the store creation times determine the cutoff.
+        for offset in [-1, 0, 1] {
+            let mut fixture = bundle.clone();
+            for event in &mut fixture.artifacts {
+                match &mut event.experience {
+                    Some(ExperienceEvent::Correction { .. }) => event.timestamp_created = START_MS,
+                    Some(ExperienceEvent::OutcomeSync { .. }) => {
+                        event.timestamp_created = START_MS + offset
+                    }
+                    Some(ExperienceEvent::Outcome { lesson_id, .. }) => {
+                        *lesson_id = None;
+                        event.related_artifact_ids = vec![id.to_owned()];
+                        event.timestamp_created = START_MS + offset;
+                    }
+                    _ => {}
+                }
+            }
+            let replica = MemoryStore::new();
+            import_bundle(&replica, &tenant(), fixture).await.unwrap();
+            let history = resolve_case(&replica, &tenant(), id).await.unwrap();
+            assert_eq!(
+                history.outcomes,
+                OutcomeCounts {
+                    helped: 5,
+                    failed: 1,
+                    not_applicable: 0
+                }
+            );
+            let expected = if offset < 0 {
+                OutcomeCounts::default()
+            } else {
+                history.outcomes
+            };
+            let host = recent_host_lessons(&replica, &tenant(), "dori", &[], 5)
+                .await
+                .unwrap();
+            assert_eq!(host[0].outcomes, expected);
+            let review = reflect(
+                &replica,
+                ReflectQuery {
+                    tenant_id: tenant(),
+                    project_id: ProjectId::from("project_a"),
+                    project_only: false,
+                    min_helped: 5,
+                    limit: 5,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(review.promote_candidates.len(), usize::from(offset >= 0));
+            assert_eq!(review.failing_cases.len(), usize::from(offset >= 0));
+            let hits = lessons(&replica, query("project_a", "sbatch")).await;
+            assert_eq!(
+                hits[0].get("outcomes"),
+                (offset >= 0).then_some(&json!(expected))
+            );
+        }
     }
 
     #[tokio::test]

@@ -46,6 +46,14 @@ pub(super) async fn render_recall<S: Store>(
                 inert_text(description, PROBLEM_CHARS)
             ));
         }
+        if !item.failed_attempts.is_empty() {
+            let actions = item
+                .failed_attempts
+                .iter()
+                .map(|action| inert_text(action, 100))
+                .collect::<Vec<_>>();
+            out.push_str(&format!("   avoid: {}\n", actions.join(" | ")));
+        }
         out.push_str(&format!(
             "   case: {}\n",
             case_label(&lesson.problem_id, item.shared_id.as_deref())

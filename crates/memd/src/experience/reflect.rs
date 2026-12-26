@@ -152,7 +152,7 @@ pub async fn reflect<S: Store + ?Sized>(store: &S, query: ReflectQuery) -> Resul
                 tool: lesson.applicability.tool.clone(),
                 machine: lesson.applicability.machine.clone(),
                 evidence: lesson.evidence,
-                outcomes: case.outcomes,
+                outcomes: case.current_outcomes(),
                 cluster_size: 1,
                 similar_problem_ids: Vec::new(),
             },

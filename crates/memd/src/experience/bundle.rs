@@ -239,111 +239,47 @@ fn reject_stale_override(
     if existing.is_empty() {
         return Ok(());
     }
-    let (heads, conflicts) = current_lesson_heads(existing)?;
-    let existing_by_id = existing
-        .iter()
-        .map(|artifact| (artifact.artifact_id.as_str(), artifact))
-        .collect::<HashMap<_, _>>();
-    let imported_by_id = imported
-        .iter()
-        .map(|artifact| (artifact.artifact_id.as_str(), artifact))
-        .collect::<HashMap<_, _>>();
-    let mut current_by_root: HashMap<String, Vec<&TaskArtifact>> = HashMap::new();
-    for head in &heads {
-        current_by_root
-            .entry(lesson_root_id(&head.artifact_id, &existing_by_id)?)
-            .or_default()
-            .push(head);
-    }
-    for conflict_id in conflicts.iter().flatten() {
-        let artifact = existing_by_id
-            .get(conflict_id.as_str())
-            .ok_or_else(|| validation(format!("conflicting head '{conflict_id}' is missing")))?;
-        current_by_root
-            .entry(lesson_root_id(conflict_id, &existing_by_id)?)
-            .or_default()
-            .push(artifact);
-    }
-    for correction in imported {
-        if replayed.contains(&correction.artifact_id) {
-            continue;
-        }
-        let ExperienceEvent::Correction { supersedes_id, .. } = required_event(correction)? else {
-            continue;
-        };
-        let Some(existing_target) =
-            first_existing_correction_target(supersedes_id, &existing_by_id, &imported_by_id)?
-        else {
-            continue;
-        };
-        let root = lesson_root_id(&existing_target.artifact_id, &existing_by_id)?;
-        let Some(current) = current_by_root.get(&root) else {
-            continue;
-        };
-        if current
-            .iter()
-            .any(|head| head.artifact_id == existing_target.artifact_id)
-        {
-            continue;
-        }
-        let newest = current
-            .iter()
-            .max_by_key(|head| event_time(head))
-            .expect("current lesson root has at least one head");
-        if event_time(correction) >= event_time(newest) {
-            return Err(validation(format!(
-                "correction '{}' targets stale ancestor '{}' and could override current head '{}'",
-                correction.artifact_id, existing_target.artifact_id, newest.artifact_id
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn first_existing_correction_target<'a>(
-    target_id: &str,
-    existing_by_id: &HashMap<&str, &'a TaskArtifact>,
-    imported_by_id: &HashMap<&str, &TaskArtifact>,
-) -> Result<Option<&'a TaskArtifact>> {
-    let mut current_id = target_id;
-    let mut seen = HashSet::new();
-    loop {
-        if !seen.insert(current_id.to_string()) {
-            return Err(validation("imported correction chain contains a cycle"));
-        }
-        if let Some(existing) = existing_by_id.get(current_id) {
-            return Ok(Some(*existing));
-        }
-        let Some(imported) = imported_by_id.get(current_id) else {
-            return Ok(None);
-        };
-        let ExperienceEvent::Correction { supersedes_id, .. } = required_event(imported)? else {
-            return Ok(None);
-        };
-        current_id = supersedes_id;
-    }
-}
-
-fn lesson_root_id(artifact_id: &str, by_id: &HashMap<&str, &TaskArtifact>) -> Result<String> {
-    let mut current = artifact_id;
-    let mut seen = HashSet::new();
-    loop {
-        if !seen.insert(current.to_string()) {
-            return Err(validation("correction chain contains a cycle"));
-        }
-        let artifact = by_id
-            .get(current)
-            .ok_or_else(|| validation(format!("lesson ancestor '{current}' does not exist")))?;
-        match required_event(artifact)? {
-            ExperienceEvent::Lesson(_) => return Ok(current.to_string()),
-            ExperienceEvent::Correction { supersedes_id, .. } => current = supersedes_id,
-            _ => {
-                return Err(validation(format!(
-                    "artifact '{current}' is not in a lesson correction chain"
-                )));
+    // After a merge, a head can belong to several original lessons. Protect
+    // the stale ancestors of each one, including through imported chains.
+    let mut stale = HashMap::new();
+    for branch in super::validation::lesson_branches(existing)? {
+        let newest = branch.latest[0];
+        for id in branch.ids {
+            if !branch.latest.iter().any(|head| head.artifact_id == id) {
+                // An incoming correction must be older than every branch
+                // it could override through a shared ancestor.
+                let bound = stale.entry(id).or_insert(newest);
+                if event_time(newest) < event_time(bound) {
+                    *bound = newest;
+                }
             }
         }
     }
+    let imported_by_id = imported
+        .iter()
+        .filter(|artifact| !replayed.contains(&artifact.artifact_id))
+        .map(|artifact| (artifact.artifact_id.as_str(), artifact))
+        .collect::<HashMap<_, _>>();
+    for correction in imported_by_id.values() {
+        let mut pending: Vec<_> = required_event(correction)?.correction_targets().collect();
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(parent) = imported_by_id.get(id) {
+                pending.extend(required_event(parent)?.correction_targets());
+            } else if let Some(newest) = stale.get(id) {
+                if event_time(correction) >= event_time(newest) {
+                    return Err(validation(format!(
+                        "correction '{}' targets stale ancestor '{}' and could override current head '{}'",
+                        correction.artifact_id, id, newest.artifact_id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn topological_order(pending: &mut Vec<TaskArtifact>) -> Result<Vec<TaskArtifact>> {
@@ -397,13 +333,16 @@ fn causal_reference_ids(event: &ExperienceEvent) -> Vec<&str> {
         ],
         ExperienceEvent::Correction {
             problem_id,
-            supersedes_id,
             replacement,
-        } => vec![
-            problem_id.as_str(),
-            supersedes_id.as_str(),
-            replacement.supporting_check_id.as_str(),
-        ],
+            ..
+        } => {
+            let mut refs = vec![
+                problem_id.as_str(),
+                replacement.supporting_check_id.as_str(),
+            ];
+            refs.extend(event.correction_targets());
+            refs
+        }
         ExperienceEvent::Outcome {
             problem_id,
             lesson_id,

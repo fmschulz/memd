@@ -203,6 +203,7 @@ fn enrich_operation_arguments_with_task(
         "experience.record"
             | "experience.record_check"
             | "experience.note"
+            | "experience.evolve"
             | "experience.note_batch"
             | "experience.outcome"
             | "experience.retire"

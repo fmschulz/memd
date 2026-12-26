@@ -42,8 +42,8 @@ impl CaseState {
 /// Read the state events of a case in the order the store created them. The
 /// creation time is set by the store, so a writer cannot backdate a retire or
 /// a sync.
-pub(super) fn case_state(events: &[TaskArtifact]) -> CaseState {
-    let mut ordered = events.iter().collect::<Vec<_>>();
+pub(super) fn case_state<'a>(events: impl IntoIterator<Item = &'a TaskArtifact>) -> CaseState {
+    let mut ordered = events.into_iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| {
         left.timestamp_created
             .cmp(&right.timestamp_created)
@@ -81,6 +81,44 @@ pub(super) fn case_state(events: &[TaskArtifact]) -> CaseState {
         }
     }
     state
+}
+
+impl ExperienceCase {
+    /// Reuse attributable to the current lessons. Untargeted events use store
+    /// creation time because observation times can be supplied by the caller.
+    pub(super) fn current_outcomes(&self) -> OutcomeCounts {
+        let Some(newest) = self
+            .current_lessons
+            .iter()
+            .map(|head| head.timestamp_created)
+            .max()
+        else {
+            return OutcomeCounts::default();
+        };
+        let corrected = self
+            .events
+            .iter()
+            .any(|event| matches!(event.experience, Some(ExperienceEvent::Correction { .. })));
+        case_state(self.events.iter().filter(|event| {
+            match &event.experience {
+                Some(ExperienceEvent::Outcome {
+                    lesson_id: Some(id),
+                    ..
+                }) => self
+                    .current_lessons
+                    .iter()
+                    .any(|head| head.artifact_id == *id),
+                Some(ExperienceEvent::Outcome {
+                    lesson_id: None, ..
+                }) => event.timestamp_created >= newest,
+                Some(ExperienceEvent::OutcomeSync { .. }) => {
+                    !corrected || event.timestamp_created >= newest
+                }
+                _ => false,
+            }
+        }))
+        .total()
+    }
 }
 
 /// What [`record_outcome`] stored and the totals of the case after it.

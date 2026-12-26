@@ -78,6 +78,12 @@ impl CliEnv {
         note_case(&self.data_dir, &self.project_dir, project, file, extra)
     }
 
+    fn evolve(&self, project: &str, id: &str, case: &Value) -> Value {
+        let file = self.write_case("replacement.json", case);
+        let command = self.experience(project, &["evolve", id, file.to_str().unwrap()]);
+        successful_json(command, "experience evolve").0
+    }
+
     fn find(&self, project: &str, query: &str, extra: &[&str]) -> Value {
         find_in(&self.data_dir, &self.project_dir, project, query, extra)
     }
@@ -1015,6 +1021,7 @@ fn note_records_an_observed_case_that_find_and_get_label() {
     assert_eq!(found["status"], "matches", "{found}");
     let hit = &found["lessons"][0];
     assert_eq!(hit["evidence"], "observed");
+    assert_eq!(hit["failed_attempts"], example_case()["failed"]);
     assert_eq!(hit["artifact"]["artifact_id"], lesson_id);
     let lesson = &hit["artifact"]["experience"];
     assert_eq!(
@@ -1061,6 +1068,376 @@ fn note_records_an_observed_case_that_find_and_get_label() {
         events[3]["experience"]["command"],
         "uv run python -c 'print(1)'"
     );
+}
+
+#[test]
+fn find_excludes_only_negative_net_outcomes_on_request() {
+    let env = CliEnv::new();
+    let mut keep = Vec::new();
+    for (fix, outcomes) in [
+        ("Use scratch", vec!["--helped"]),
+        ("Change directory", vec![]),
+        ("Switch disks", vec!["--helped", "--failed"]),
+    ] {
+        let mut case = example_case();
+        case["fix"] = json!(fix);
+        let note = env.note(PROJECT_A, &env.write_case("case.json", &case), &[]);
+        for flag in &outcomes {
+            successful_output(
+                env.experience(
+                    PROJECT_A,
+                    &["outcome", note["problem_id"].as_str().unwrap(), flag],
+                ),
+                "outcome",
+            );
+        }
+        if !outcomes.contains(&"--failed") {
+            keep.push(note["lesson_id"].clone());
+        }
+    }
+    assert_eq!(
+        env.find(PROJECT_A, "uv", &[])["lessons"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let filtered = env.find(PROJECT_A, "uv", &["--exclude-failing"]);
+    let ids: Vec<_> = filtered["lessons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["artifact"]["artifact_id"].clone())
+        .collect();
+    assert_eq!(ids, keep);
+}
+
+#[test]
+fn evolve_resets_recall_and_reflection_but_keeps_outcome_history() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    let note = env.note(PROJECT_A, &env.write_case("case.json", &case), &[]);
+    let id = note["problem_id"].as_str().unwrap();
+    let run = |args: &[&str]| successful_json(env.experience(PROJECT_A, args), "experience").0;
+    let find = || env.find(PROJECT_A, "uv", &["--exclude-failing"]);
+    for _ in 0..3 {
+        run(&["outcome", id, "--failed"]);
+    }
+    assert_eq!(find()["status"], "abstain");
+    assert_eq!(
+        run(&["reflect"])["failing_cases"][0]["outcomes"]["failed"],
+        3
+    );
+
+    case["fix"] = json!("use a writable project directory");
+    let evolved = env.evolve(PROJECT_A, id, &case);
+    let hit = &find()["lessons"][0];
+    assert_eq!(hit["artifact"]["artifact_id"], evolved["lesson_id"]);
+    assert!(hit.get("outcomes").is_none());
+    let reflection = run(&["reflect"]);
+    assert_eq!(reflection["failing_cases"], json!([]));
+    assert_eq!(reflection["zero_reuse_count"], 1);
+
+    assert_eq!(
+        run(&["outcome", id, "--helped"])["lesson_id"],
+        evolved["lesson_id"]
+    );
+    assert_eq!(
+        find()["lessons"][0]["outcomes"],
+        json!({"helped": 1, "failed": 0, "not_applicable": 0})
+    );
+    case["fix"] = json!("select a writable cache on the current host");
+    env.evolve(PROJECT_A, id, &case);
+    assert!(find()["lessons"][0].get("outcomes").is_none());
+    assert_eq!(
+        run(&["reflect", "--min-helped", "1"])["promote_candidates"],
+        json!([])
+    );
+    let history = run(&["get", id]);
+    assert_eq!(
+        history["outcomes"],
+        json!({"helped": 1, "failed": 3, "not_applicable": 0})
+    );
+    assert_eq!(
+        event_kinds(&history)
+            .into_iter()
+            .filter(|kind| *kind == "outcome")
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn evolve_inherits_visibility_unless_explicitly_changed() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    case["visibility"] = json!("project");
+    let note = env.note(PROJECT_A, &env.write_case("private.json", &case), &[]);
+    let id = note["problem_id"].as_str().unwrap();
+    let other = || env.find(PROJECT_B, "uv", &[]);
+    case.as_object_mut().unwrap().remove("visibility");
+    case["fix"] = json!("use a project cache");
+    env.evolve(PROJECT_A, id, &case);
+    assert_eq!(other()["status"], "abstain");
+    failed_output(env.get(PROJECT_B, id), "private evolved case");
+    let own = env.find(PROJECT_A, "uv", &[]);
+    assert_eq!(
+        own["lessons"][0]["artifact"]["experience"]["replacement"]["visibility"],
+        "project"
+    );
+
+    case["visibility"] = json!("shared");
+    let shared = env.evolve(PROJECT_A, id, &case);
+    assert_eq!(
+        other()["lessons"][0]["artifact"]["artifact_id"],
+        shared["lesson_id"]
+    );
+    case.as_object_mut().unwrap().remove("visibility");
+    case["fix"] = json!("use a writable project cache");
+    env.evolve(PROJECT_A, id, &case);
+    assert_eq!(other()["status"], "matches");
+    case["visibility"] = json!("project");
+    env.evolve(PROJECT_A, id, &case);
+    assert_eq!(other()["status"], "abstain");
+}
+
+#[test]
+fn evolve_retry_does_not_append_or_erase_earned_outcomes() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    let note = env.note(PROJECT_A, &env.write_case("case.json", &case), &[]);
+    let id = note["problem_id"].as_str().unwrap();
+    case["fix"] = json!("use a writable project cache");
+    case["failed"] = json!(["clear cache"]);
+    let first = env.evolve(PROJECT_A, id, &case);
+    successful_output(
+        env.experience(PROJECT_A, &["outcome", id, "--helped"]),
+        "helped",
+    );
+    let before = store_counts(&env.data_dir);
+    let retry = env.evolve(PROJECT_A, id, &case);
+    assert_eq!(store_counts(&env.data_dir), before);
+    assert_eq!(first["replay"], false);
+    assert_eq!(retry["replay"], true);
+    assert_eq!(retry["lesson_id"], first["lesson_id"]);
+    assert_eq!(retry["check_id"], first["check_id"]);
+    assert_eq!(retry["appended_attempt_ids"], json!([]));
+    assert_eq!(retry["superseded_lesson_ids"], json!([]));
+    assert_eq!(retry["rows_written"], 0);
+    assert_eq!(
+        env.find(PROJECT_A, "uv", &[])["lessons"][0]["outcomes"]["helped"],
+        1
+    );
+
+    case["failed"] = json!(["switch disks"]);
+    assert_eq!(env.evolve(PROJECT_A, id, &case)["replay"], false);
+    case["check"]["result"] = json!("passed a second check");
+    assert_eq!(env.evolve(PROJECT_A, id, &case)["replay"], false);
+    case["evidence"] = json!(["new evidence"]);
+    assert_eq!(env.evolve(PROJECT_A, id, &case)["replay"], false);
+}
+
+#[test]
+fn evolve_from_stdin_keeps_history_and_updates_recall_and_memory_md() {
+    let env = CliEnv::new();
+    let mut case = example_case();
+    let note = env.note(
+        PROJECT_A,
+        &env.write_case("case.json", &case),
+        &["--compact"],
+    );
+    let id = note["problem_id"].as_str().unwrap();
+    let old_fix = case["fix"].clone();
+    case["failed"] = json!([case["failed"][0], old_fix, "clear cache", "clear cache"]);
+    case["fix"] = json!("use a writable project directory");
+    let mut child = env
+        .experience(
+            PROJECT_A,
+            &["evolve", id, "-", "--compact", "--shared-id", "EXP-22"],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(case.to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let evolved: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(evolved["problem_id"], id);
+    assert_eq!(evolved["superseded_lesson_ids"], json!([note["lesson_id"]]));
+    assert_eq!(evolved["evidence"], "observed");
+    assert_eq!(evolved["rows_written"], 1);
+    assert_eq!(store_counts(&env.data_dir), (2, 10));
+    let found = env.find(PROJECT_A, "uv cache", &[]);
+    assert_eq!(found["lessons"].as_array().unwrap().len(), 1);
+    let hit = &found["lessons"][0];
+    assert_eq!(hit["artifact"]["artifact_id"], evolved["lesson_id"]);
+    assert_eq!(
+        hit["artifact"]["experience"]["replacement"]["guidance"],
+        case["fix"]
+    );
+    assert_eq!(hit["shared_id"], "EXP-22");
+    assert_eq!(
+        hit["failed_attempts"],
+        json!([case["failed"][0], old_fix, "clear cache"])
+    );
+    let (history, _) = successful_json(env.get(PROJECT_A, id), "get evolved case");
+    assert_eq!(
+        event_kinds(&history),
+        [
+            FULL_KINDS.as_slice(),
+            &[
+                "attempt",
+                "attempt",
+                "attempt",
+                "observed_check",
+                "correction"
+            ]
+        ]
+        .concat()
+    );
+    let events = &history["events"];
+    assert_eq!(
+        events[5]["experience"]["previous_attempt_id"],
+        note["attempt_ids"][1]
+    );
+    assert_eq!(
+        evolved["appended_attempt_ids"],
+        json!([
+            events[5]["artifact_id"],
+            events[6]["artifact_id"],
+            events[7]["artifact_id"]
+        ])
+    );
+    assert_eq!(events[5]["experience"]["action"], old_fix);
+    assert_eq!(
+        events[8]["experience"]["attempt_id"],
+        events[7]["artifact_id"]
+    );
+    assert_eq!(events[9]["experience"]["supersedes_id"], note["lesson_id"]);
+    assert_eq!(
+        events[9]["experience"]["replacement"]["supporting_check_id"],
+        evolved["check_id"]
+    );
+    assert_eq!(history["current_lessons"], json!([events[9]]));
+
+    let mut digest = base_command(&env.data_dir, &env.project_dir);
+    digest
+        .args([
+            "memory-md",
+            "--tenant-id",
+            TENANT,
+            "--project-id",
+            PROJECT_A,
+            "--project-dir",
+        ])
+        .arg(&env.project_dir)
+        .args(["--output", "memory.md"]);
+    successful_output(digest, "memory-md after evolution");
+    let md = std::fs::read_to_string(env.project_dir.join("memory.md")).unwrap();
+    assert!(md.contains(case["fix"].as_str().unwrap()), "{md}");
+    assert!(!md.contains(old_fix.as_str().unwrap()), "{md}");
+
+    let file = env.temp.path().join("sync.jsonl");
+    std::fs::write(&file, json!({"case":case,"shared_id":"EXP-22"}).to_string()).unwrap();
+    let report = env.note(PROJECT_A, &file, &["--jsonl"]);
+    assert_eq!(report["replayed"], 1, "{report}");
+    let replay = env.note(
+        PROJECT_A,
+        &env.write_case("sync.json", &case),
+        &["--shared-id", "EXP-22"],
+    );
+    assert_eq!(replay["problem_id"], id);
+    assert_eq!(replay["replay"], true);
+    assert_eq!(store_counts(&env.data_dir), (2, 10));
+}
+
+#[test]
+fn warm_evolve_and_direct_operation_replace_the_cached_lesson() {
+    let env = CliEnv::with_scope();
+    let mut case = example_case();
+    case["visibility"] = json!("project");
+    let note = env.note(PROJECT, &env.write_case("case.json", &case), &[]);
+    let id = note["problem_id"].as_str().unwrap();
+    let (_guard, pid) = start_worker(&env.data_dir, &env.project_dir);
+    let warm = |args: &[&str]| {
+        let mut command =
+            experience_command(&env.data_dir, &env.project_dir, THREAD_REPAIR, "required");
+        command.args(args);
+        successful_json(command, "warm experience").0
+    };
+    let find = || warm(&["find", "uv cache"]);
+    assert_eq!(
+        find()["lessons"][0]["artifact"]["artifact_id"],
+        note["lesson_id"]
+    );
+    case["fix"] = json!("change the project cache path");
+    case.as_object_mut().unwrap().remove("visibility");
+    let mut auto = experience_command(&env.data_dir, &env.project_dir, THREAD_REPAIR, "auto");
+    auto.args(["evolve", id])
+        .arg(env.write_case("improved.json", &case));
+    let evolved = successful_json(auto, "warm evolve").0;
+    let found = find();
+    assert_eq!(found["lessons"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        found["lessons"][0]["artifact"]["artifact_id"],
+        evolved["lesson_id"]
+    );
+    assert_eq!(
+        found["lessons"][0]["artifact"]["provenance"]["execution"]["native_thread_id"],
+        THREAD_REPAIR
+    );
+    let evidence = env.project_dir.join("cache-config");
+    std::fs::write(&evidence, "project cache path").unwrap();
+    let (check, _) = run_check(
+        &env.data_dir,
+        &env.project_dir,
+        THREAD_REPAIR,
+        evolved["appended_attempt_ids"][0].as_str().unwrap(),
+        &[&evidence],
+        5,
+        Path::new("test"),
+        &[Path::new("-s"), &evidence],
+    );
+    assert_eq!(check["status"], "passed");
+    case["check"] = json!({"method": "executed", "result": "config present", "receipt_id": check["artifact_id"]});
+    let mut call = client_command(&env.data_dir, &env.project_dir, THREAD_REPAIR);
+    call.args(["call", "experience.evolve", "--warm", "required", "--json"])
+        .arg(
+            json!({
+                "tenant_id": TENANT, "project_id": PROJECT, "problem_id": id, "case": case
+            })
+            .to_string(),
+        );
+    let result = successful_json(call, "experience.evolve").0;
+    assert_eq!(result["check_id"], check["artifact_id"]);
+    assert_eq!(result["appended_attempt_ids"], json!([]));
+    assert_eq!(result["evidence"], "executed");
+    assert_eq!(
+        result["superseded_lesson_ids"],
+        json!([evolved["lesson_id"]])
+    );
+    let promoted = find();
+    assert_eq!(
+        promoted["lessons"][0]["artifact"]["artifact_id"],
+        result["lesson_id"]
+    );
+    assert_eq!(promoted["lessons"][0]["evidence"], "executed");
+    assert_eq!(
+        promoted["lessons"][0]["artifact"]["experience"]["replacement"]["visibility"],
+        "project"
+    );
+    assert_eq!(worker_pid(&env.data_dir, &env.project_dir), pid);
 }
 
 #[test]
@@ -1606,6 +1983,15 @@ fn get_from_another_project_hides_project_only_lessons() {
     assert_eq!(lessons[0]["experience"]["visibility"], "shared");
     assert_eq!(other["resolution_state"], "resolved");
     assert_eq!(event_kinds(&other), FULL_KINDS);
+
+    let mut merged = example_case();
+    merged.as_object_mut().unwrap().remove("visibility");
+    let result = env.evolve(PROJECT_A, problem_id, &merged);
+    assert_eq!(result["superseded_lesson_ids"].as_array().unwrap().len(), 2);
+    failed_output(
+        env.get(PROJECT_B, problem_id),
+        "merged private and shared heads",
+    );
 }
 
 #[test]
@@ -1828,6 +2214,7 @@ fn outcome_retire_and_reflect_work_through_the_cli() {
         format!(
             "1. set UV_CACHE_DIR to a turn-local directory\n   \
              problem: uv cache is read-only in the Codex sandbox\n   \
+             avoid: retry with the default cache\n   \
              case: {problem_id} (shared EXP-17)\n   \
              when: uv, cache, read-only, os error 30\n   \
              applies to: tool uv\n   \
